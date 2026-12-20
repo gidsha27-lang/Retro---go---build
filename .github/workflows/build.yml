@@ -1,14 +1,3 @@
-# Build Retro-Go online (phone only)
-
-1. Make a free account on github.com and create a **new repository** (any name, Public).
-2. In the repo tap **Add file > Create new file**.
-3. In the file name box type exactly: `.github/workflows/build.yml`
-4. Paste everything from the code block below, then tap **Commit changes**.
-5. Open the **Actions** tab > **build-retro-go** > **Run workflow**.
-6. Wait ~10-25 min. Open the finished run, scroll to **Artifacts**, download **retro-go-image** (a zip).
-7. Unzip it: inside is the `retro-go_..._esp32-s3-st7735.img` file.
-
-```yaml
 name: build-retro-go
 on:
   workflow_dispatch:
@@ -195,4 +184,3 @@ jobs:
         with:
           name: retro-go-image
           path: retro-go/*.img
-```
