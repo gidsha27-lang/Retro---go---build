@@ -1,4 +1,4 @@
-name: build-retro-go
+name: build-retro-go-v2
 on:
   workflow_dispatch:
 
@@ -6,6 +6,22 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: espressif/idf:release-v4.4
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: A-normal
+            rot: 5
+            bgr: 0
+          - name: B-swap-colors
+            rot: 5
+            bgr: 1
+          - name: C-rotate180
+            rot: 3
+            bgr: 0
+          - name: D-rotate180-swap-colors
+            rot: 3
+            bgr: 1
     steps:
       - name: Get Retro-Go source (pinned version)
         run: |
@@ -58,21 +74,51 @@ jobs:
                ILI9341_CMD(0x3A, 0X55); // COLMOD (Pixel Format Set RGB565 65k)
            #if defined(RG_SCREEN_ROTATION) && defined(RG_SCREEN_RGB_BGR)
                // The rotation is designed so that the user can simply try all values 0-7 to find what works.
-          @@ -243,7 +253,11 @@
+          @@ -242,8 +252,14 @@
+           #else
                #warning "LCD init sequence is not defined for this device!"
            #endif
+          +#ifndef RG_SCREEN_INIT_DOES_SLEEPOUT
                ILI9341_CMD(0x11);    // Exit Sleep
           +#ifdef RG_SCREEN_SLEEPOUT_DELAY_MS
           +    rg_usleep(RG_SCREEN_SLEEPOUT_DELAY_MS * 1000);
           +#else
                rg_usleep(10 * 1000); // Wait 10ms after sleep out
           +#endif
+          +#endif
                ILI9341_CMD(0x29);    // Display on
            }
  
+          --- a/launcher/main/gui.c
+          +++ b/launcher/main/gui.c
+          @@ -36,7 +36,7 @@
+                   .language     = rg_settings_get_number(NS_APP, SETTING_LANGUAGE, 0),
+                   .color_theme  = rg_settings_get_number(NS_APP, SETTING_COLOR_THEME, 0),
+                   .start_screen = rg_settings_get_number(NS_APP, SETTING_START_SCREEN, START_SCREEN_AUTO),
+          -        .show_preview = rg_settings_get_number(NS_APP, SETTING_SHOW_PREVIEW, PREVIEW_MODE_SAVE_COVER),
+          +        .show_preview = rg_settings_get_number(NS_APP, SETTING_SHOW_PREVIEW, RG_SCREEN_WIDTH < 240 ? PREVIEW_MODE_NONE : PREVIEW_MODE_SAVE_COVER),
+                   .scroll_mode  = rg_settings_get_number(NS_APP, SETTING_SCROLL_MODE, SCROLL_MODE_CENTER),
+                   .width        = rg_display_get_width(),
+                   .height       = rg_display_get_height(),
+          @@ -467,7 +467,14 @@
+                   tab->logo = gui_get_image("logo", tab->name);
+ 
+               rg_gui_draw_image(0, offset, LOGO_WIDTH, HEADER_HEIGHT, false, tab->logo);
+          -    if (tab->banner)
+          +    if (tab->banner && tab->banner->width > gui.width - LOGO_WIDTH - 3 && gui.width < 240)
+          +    {
+          +        // Small screen: shrink a banner that would run off the right edge
+          +        int bw = gui.width - LOGO_WIDTH - 3;
+          +        int bh = RG_MAX(1, tab->banner->height * bw / tab->banner->width);
+          +        rg_gui_draw_image(LOGO_WIDTH + 1, offset + 8, bw, bh, true, tab->banner);
+          +    }
+          +    else if (tab->banner)
+                   rg_gui_draw_image(LOGO_WIDTH + 1, offset + 8, 0, HEADER_HEIGHT - 8, false, tab->banner);
+               else
+                   rg_gui_draw_text(LOGO_WIDTH + 8, offset + 8, 0, tab->desc, gui.theme->foreground, C_TRANSPARENT, RG_TEXT_BIGGER);
           --- /dev/null
           +++ b/components/retro-go/targets/esp32-s3-st7735/config.h
-          @@ -0,0 +1,92 @@
+          @@ -0,0 +1,104 @@
           +// Target definition: ESP32-S3 N16R8 (16MB flash, 8MB octal PSRAM) + 1.8" ST7735 (128x160) + microSD + 8 buttons, no sound
           +#define RG_TARGET_NAME             "ESP32-S3-ST7735"
           +
@@ -82,7 +128,7 @@ jobs:
           +// Storage (microSD over SPI, its own bus: NOT shared with the TFT)
           +#define RG_STORAGE_ROOT             "/sd"
           +#define RG_STORAGE_SDSPI_HOST       SPI3_HOST
-          +#define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
+          +#define RG_STORAGE_SDSPI_SPEED      10000 // kHz. Slower than default but much safer with jumper wires
           +
           +// Audio: none (no speaker/buzzer). Retro-Go falls back to its silent "dummy" sink, which still paces the games at the right speed.
           +#define RG_AUDIO_USE_BUZZER_PIN     0
@@ -99,6 +145,8 @@ jobs:
           +#define RG_SCREEN_ROTATE            0
           +#define RG_SCREEN_VISIBLE_AREA      {0, 0, 0, 0}
           +#define RG_SCREEN_SAFE_AREA         {0, 0, 0, 0}
+          +// Always redraw the whole frame (41 KB, ~12 ms at 26 MHz). A stray bad pixel from a long wire then heals on the next frame.
+          +#define RG_SCREEN_PARTIAL_UPDATES   0
           +
           +// Landscape MADCTL = (RG_SCREEN_ROTATION << 5) | (RG_SCREEN_RGB_BGR ? 0x08 : 0)
           +// If the picture is mirrored/upside down try ROTATION 3, 5, 6 or 0..7. If red and blue are swapped set RGB_BGR to 1.
@@ -113,7 +161,11 @@ jobs:
           +// Small screen: use the smallest GUI font
           +#define RG_FONT_DEFAULT             RG_FONT_BASIC_8
           +
+          +// Same order as Adafruit's INITR_BLACKTAB: sleep out FIRST (+120 ms), then power/gamma/format registers, then display on.
+          +#define RG_SCREEN_INIT_DOES_SLEEPOUT
           +#define RG_SCREEN_INIT()                                                                                         \
+          +    ILI9341_CMD(0x11);                                             /* Sleep out */                              \
+          +    rg_usleep(120 * 1000);                                                                                       \
           +    ILI9341_CMD(0xB1, 0x01, 0x2C, 0x2D);                           /* Frame rate, normal mode */                \
           +    ILI9341_CMD(0xB2, 0x01, 0x2C, 0x2D);                           /* Frame rate, idle mode */                  \
           +    ILI9341_CMD(0xB3, 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D);         /* Frame rate, partial mode */               \
@@ -125,10 +177,12 @@ jobs:
           +    ILI9341_CMD(0xC4, 0x8A, 0xEE);                                 /* Power control 5 */                        \
           +    ILI9341_CMD(0xC5, 0x0E);                                       /* VCOM */                                   \
           +    ILI9341_CMD(0x20);                                             /* Inversion off (use 0x21 if colors look negative) */ \
+          +    ILI9341_CMD(0x36, (RG_SCREEN_RGB_BGR ? 0x08 : 0x00) | (RG_SCREEN_ROTATION << 5)); /* Orientation + color order */ \
           +    ILI9341_CMD(0x3A, 0x05);                                       /* 16-bit RGB565 */                          \
           +    ILI9341_CMD(0xE0, 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2d, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10); \
           +    ILI9341_CMD(0xE1, 0x03, 0x1d, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10); \
-          +    ILI9341_CMD(0x13);                                             /* Normal display mode on */
+          +    ILI9341_CMD(0x13);                                             /* Normal display mode on */                 \
+          +    rg_usleep(20 * 1000);
           +
           +// Input: 8 buttons wired to GND (internal pull-ups)
           +// Refer to rg_input.h to see all available RG_KEY_* and RG_GAMEPAD_*_MAP types
@@ -147,6 +201,10 @@ jobs:
           +    {RG_KEY_MENU,   .src = RG_KEY_SELECT | RG_KEY_START},\
           +    {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_A},\
           +}
+          +
+          +// Hold SELECT+START while powering on to open the recovery menu.
+          +// (Default is "any button", which would trigger recovery from a stuck button or a stray wire.)
+          +#define RG_RECOVERY_BTN RG_KEY_MENU
           +
           +// Battery: none
           +// Status LED: none
@@ -171,16 +229,39 @@ jobs:
           mkdir -p $T/docs
           cp components/retro-go/targets/esp32-s3-devkit/sdkconfig $T/sdkconfig
           cp components/retro-go/targets/esp32-s3-devkit/env.py $T/env.py
+          sed -i 's/^CONFIG_SPIRAM_MEMTEST=y/CONFIG_SPIRAM_MEMTEST=n/' $T/sdkconfig
+          grep -n SPIRAM_MEMTEST $T/sdkconfig
+          sed -i 's/^#define RG_SCREEN_ROTATION .*/#define RG_SCREEN_ROTATION          ${{ matrix.rot }}/' $T/config.h
+          sed -i 's/^#define RG_SCREEN_RGB_BGR .*/#define RG_SCREEN_RGB_BGR           ${{ matrix.bgr }}/' $T/config.h
+          grep -n "RG_SCREEN_ROTATION\|RG_SCREEN_RGB_BGR" $T/config.h
 
       - name: Build image
         run: |
           cd retro-go
           . /opt/esp/idf/export.sh
           python rg_tool.py --target=esp32-s3-st7735 build-img
+          mv retro-go_*.img "retro-go-${{ matrix.name }}.img"
           ls -la *.img
 
       - name: Upload image
         uses: actions/upload-artifact@v4
         with:
-          name: retro-go-image
+          name: img-${{ matrix.name }}
           path: retro-go/*.img
+
+  bundle:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Collect all images
+        uses: actions/download-artifact@v4
+        with:
+          pattern: img-*
+          merge-multiple: true
+          path: out
+
+      - name: Upload bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: retro-go-images
+          path: out/*.img
