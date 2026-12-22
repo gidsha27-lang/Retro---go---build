@@ -13,7 +13,9 @@ jobs:
           rm -rf retro-go
           git init retro-go
           cd retro-go
-          git remote add origin https://github.com
+          REPO_HOST="github.com"
+          REPO_SLUG="ducalex/retro-go.git"
+          git remote add origin "https://${REPO_HOST}/${REPO_SLUG}"
           git fetch --depth 1 origin 4ced120669750ca7228fd0414211430c1d923166
           git checkout FETCH_HEAD
 
