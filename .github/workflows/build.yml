@@ -12,7 +12,7 @@ jobs:
 
     steps:
       - name: Checkout Retro-Go fork
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Generate my-s3-st7735 target config and sdkconfig overrides
         run: |
@@ -100,7 +100,7 @@ jobs:
         run: python3 rg_tool.py --target my-s3-st7735 build-img
 
       - name: Upload flashable .img artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: retro-go-my-s3-st7735-img
           path: "*.img"
