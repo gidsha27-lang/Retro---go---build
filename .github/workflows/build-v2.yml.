@@ -1,81 +1,139 @@
-name: Build Custom Retro-Go (ESP32-S3 + Adafruit 1.8 ST7735)
-
+name: build-retro-go
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
     container: espressif/idf:release-v4.4
-
     steps:
-      - name: Checkout Retro-Go fork
-        uses: actions/checkout@v4
-
-      - name: Generate my-s3-st7735 target config and sdkconfig overrides
+      - name: Get Retro-Go source (pinned version)
         run: |
-          TARGET_DIR="components/retro-go/targets/my-s3-st7735"
-          rm -rf "$TARGET_DIR"
-          cp -r "components/retro-go/targets/esp32-s3-devkit" "$TARGET_DIR"
+          git config --global --add safe.directory '*'
+          rm -rf retro-go
+          git init retro-go
+          cd retro-go
+          REPO_HOST="github.com"
+          REPO_SLUG="ducalex/retro-go.git"
+          git remote add origin "https://${REPO_HOST}/${REPO_SLUG}"
+          git fetch --depth 1 origin 4ced120669750ca7228fd0414211430c1d923166
+          git checkout FETCH_HEAD
 
-          cat > "$TARGET_DIR/config.h" << 'EOF'
-          #define RG_TARGET_NAME "MY-S3-ST7735"
+      - name: Add ESP32-S3 + ST7735 target
+        run: |
+          cd retro-go
+          mkdir -p components/retro-go/targets/esp32-s3-st7735/docs
+          cp components/retro-go/targets/esp32-s3-devkit/sdkconfig components/retro-go/targets/esp32-s3-st7735/sdkconfig
+          cp components/retro-go/targets/esp32-s3-devkit/env.py components/retro-go/targets/esp32-s3-st7735/env.py
+          python3 - <<'PY'
+          from pathlib import Path
 
-          // Display: Adafruit 1.8" 128x160 ST7735R TFT on SPI2_HOST (backlight tied to 3V3)
-          #define RG_SCREEN_DRIVER            0
-          #define RG_SCREEN_HOST              SPI2_HOST
-          #define RG_SCREEN_SPEED             SPI_MASTER_FREQ_40M
-          #define RG_SCREEN_BACKLIGHT         1
-          #define RG_SCREEN_WIDTH             128
-          #define RG_SCREEN_HEIGHT            160
-          #define RG_SCREEN_ROTATE            0
-          #define RG_SCREEN_VISIBLE_AREA      {0, 0, 0, 0}
-          #define RG_SCREEN_SAFE_AREA         {0, 0, 0, 0}
-          #define RG_SCREEN_INIT()                                                \
-              ILI9341_CMD(0x01);                                                  \
-              ILI9341_CMD(0x11);                                                  \
-              ILI9341_CMD(0xB1, 0x01, 0x2C, 0x2D);                                \
-              ILI9341_CMD(0xB2, 0x01, 0x2C, 0x2D);                                \
-              ILI9341_CMD(0xB3, 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D);              \
-              ILI9341_CMD(0xB4, 0x07);                                            \
-              ILI9341_CMD(0xC0, 0xA2, 0x02, 0x84);                                \
-              ILI9341_CMD(0xC1, 0xC5);                                            \
-              ILI9341_CMD(0xC2, 0x0A, 0x00);                                      \
-              ILI9341_CMD(0xC3, 0x8A, 0x2A);                                      \
-              ILI9341_CMD(0xC4, 0x8A, 0xEE);                                      \
-              ILI9341_CMD(0xC5, 0x0E);                                            \
-              ILI9341_CMD(0x20);                                                  \
-              ILI9341_CMD(0x36, 0xC8);                                            \
-              ILI9341_CMD(0x3A, 0x05);                                            \
-              ILI9341_CMD(0x2A, 0x00, 0x00, 0x00, 0x7F);                          \
-              ILI9341_CMD(0x2B, 0x00, 0x00, 0x00, 0x9F);                          \
-              ILI9341_CMD(0x13);                                                  \
-              ILI9341_CMD(0x29)
+          cfg = Path("components/retro-go/config.h")
+          txt = cfg.read_text()
+          old = '#include "targets/esp32-s3-devkit/config.h"\n'
+          add = (
+              old
+              + '#elif defined(RG_TARGET_ESP32_S3_ST7735)\n'
+              + '#include "targets/esp32-s3-st7735/config.h"\n'
+          )
+          assert old in txt
+          cfg.write_text(txt.replace(old, add, 1))
 
-          #define RG_GPIO_LCD_MISO            GPIO_NUM_NC
-          #define RG_GPIO_LCD_MOSI            GPIO_NUM_11
-          #define RG_GPIO_LCD_CLK             GPIO_NUM_12
-          #define RG_GPIO_LCD_CS              GPIO_NUM_10
-          #define RG_GPIO_LCD_DC              GPIO_NUM_9
-          #define RG_GPIO_LCD_BCKL            GPIO_NUM_NC
-          #define RG_GPIO_LCD_RST             GPIO_NUM_8
+          drv = Path("components/retro-go/drivers/display/ili9341.h")
+          dtxt = drv.read_text()
+          win = '    ILI9341_CMD(0x2A, left >> 8, left & 0xff, right >> 8, right & 0xff); // Horiz\n'
+          win_new = (
+              '#ifdef RG_SCREEN_OFFSET_X\n'
+              '    left += RG_SCREEN_OFFSET_X, right += RG_SCREEN_OFFSET_X;\n'
+              '#endif\n'
+              '#ifdef RG_SCREEN_OFFSET_Y\n'
+              '    top += RG_SCREEN_OFFSET_Y, bottom += RG_SCREEN_OFFSET_Y;\n'
+              '#endif\n'
+              + win
+          )
+          assert win in dtxt
+          dtxt = dtxt.replace(win, win_new, 1)
+          rst = '    rg_usleep(5 * 1000);     // Wait 5ms after reset\n'
+          rst_new = (
+              '#ifdef RG_SCREEN_RESET_DELAY_MS\n'
+              '    rg_usleep(RG_SCREEN_RESET_DELAY_MS * 1000);\n'
+              '#else\n'
+              + rst
+              + '#endif\n'
+          )
+          assert rst in dtxt
+          dtxt = dtxt.replace(rst, rst_new, 1)
+          slp = '    rg_usleep(10 * 1000); // Wait 10ms after sleep out\n'
+          slp_new = (
+              '#ifdef RG_SCREEN_SLEEPOUT_DELAY_MS\n'
+              '    rg_usleep(RG_SCREEN_SLEEPOUT_DELAY_MS * 1000);\n'
+              '#else\n'
+              + slp
+              + '#endif\n'
+          )
+          assert slp in dtxt
+          drv.write_text(dtxt.replace(slp, slp_new, 1))
+          PY
+          cat > components/retro-go/targets/esp32-s3-st7735/config.h <<'HEADER_EOF'
+          // Target definition: ESP32-S3 N16R8 (16MB flash, 8MB octal PSRAM) + 1.8" ST7735 (128x160) + shared microSD + 8 buttons, no sound
+          #define RG_TARGET_NAME             "ESP32-S3-ST7735"
 
-          // External SD Card module on SPI3_HOST (TFT only, not using onboard TFT SD slot)
+          // NOTE (N16R8): GPIO26-37 are used internally by flash/octal PSRAM, GPIO19/20 = USB, GPIO43/44 = UART0.
+          // Do not use any of those. GPIO0/3/45/46 are strapping pins, avoided here as well.
+
+          // Storage (built-in microSD sharing SPI2_HOST with the ST7735 TFT)
           #define RG_STORAGE_ROOT             "/sd"
-          #define RG_STORAGE_SDSPI_HOST       SPI3_HOST
+          #define RG_STORAGE_SDSPI_HOST       SPI2_HOST
           #define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
-          #define RG_GPIO_SDSPI_MISO          GPIO_NUM_18
-          #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_17
-          #define RG_GPIO_SDSPI_CLK           GPIO_NUM_16
-          #define RG_GPIO_SDSPI_CS            GPIO_NUM_15
 
-          // Disable external I2S DAC so GPIOs 40 and 41 stay free for START and SELECT
+          // Audio: none (no speaker/buzzer). Retro-Go falls back to its silent "dummy" sink, which still paces the games at the right speed.
+          #define RG_AUDIO_USE_BUZZER_PIN     0
           #define RG_AUDIO_USE_INT_DAC        0
           #define RG_AUDIO_USE_EXT_DAC        0
 
-          // Active-low buttons with internal pull-ups (other leg wired to GND)
+          // Video: ST7735 uses the ILI9341-style driver (same 0x2A/0x2B/0x2C window commands, RGB565)
+          #define RG_SCREEN_DRIVER            0
+          #define RG_SCREEN_HOST              SPI2_HOST
+          #define RG_SCREEN_SPEED             SPI_MASTER_FREQ_26M // ST7735 is happiest at 20-27 MHz. Try 40M if your module copes.
+          #define RG_SCREEN_BACKLIGHT         0                   // BL pin of the module goes straight to 3V3
+          #define RG_SCREEN_WIDTH             160                 // landscape
+          #define RG_SCREEN_HEIGHT            128
+          #define RG_SCREEN_ROTATE            0
+          #define RG_SCREEN_VISIBLE_AREA      {0, 0, 0, 0}
+          #define RG_SCREEN_SAFE_AREA         {0, 0, 0, 0}
+
+          // Landscape MADCTL = (RG_SCREEN_ROTATION << 5) | (RG_SCREEN_RGB_BGR ? 0x08 : 0)
+          // If the picture is mirrored/upside down try ROTATION 3, 5, 6 or 0..7. If red and blue are swapped set RGB_BGR to 1.
+          #define RG_SCREEN_ROTATION          5
+          #define RG_SCREEN_RGB_BGR           0
+          // Pixel offset inside the controller RAM. Black tab = 0,0. Green tab usually needs X=1, Y=2 (landscape).
+          #define RG_SCREEN_OFFSET_X          0
+          #define RG_SCREEN_OFFSET_Y          0
+          // ST7735 needs ~120 ms after reset and after sleep-out
+          #define RG_SCREEN_RESET_DELAY_MS    120
+          #define RG_SCREEN_SLEEPOUT_DELAY_MS 120
+          // Small screen: use the smallest GUI font
+          #define RG_FONT_DEFAULT             RG_FONT_BASIC_8
+
+          #define RG_SCREEN_INIT()                                                                                         \
+              ILI9341_CMD(0xB1, 0x01, 0x2C, 0x2D);                           /* Frame rate, normal mode */                \
+              ILI9341_CMD(0xB2, 0x01, 0x2C, 0x2D);                           /* Frame rate, idle mode */                  \
+              ILI9341_CMD(0xB3, 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D);         /* Frame rate, partial mode */               \
+              ILI9341_CMD(0xB4, 0x07);                                       /* Inversion control */                      \
+              ILI9341_CMD(0xC0, 0xA2, 0x02, 0x84);                           /* Power control 1 */                        \
+              ILI9341_CMD(0xC1, 0xC5);                                       /* Power control 2 */                        \
+              ILI9341_CMD(0xC2, 0x0A, 0x00);                                 /* Power control 3 */                        \
+              ILI9341_CMD(0xC3, 0x8A, 0x2A);                                 /* Power control 4 */                        \
+              ILI9341_CMD(0xC4, 0x8A, 0xEE);                                 /* Power control 5 */                        \
+              ILI9341_CMD(0xC5, 0x0E);                                       /* VCOM */                                   \
+              ILI9341_CMD(0x20);                                             /* Inversion off (use 0x21 if colors look negative) */ \
+              ILI9341_CMD(0x3A, 0x05);                                       /* 16-bit RGB565 */                          \
+              ILI9341_CMD(0xE0, 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2d, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10); \
+              ILI9341_CMD(0xE1, 0x03, 0x1d, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10); \
+              ILI9341_CMD(0x13);                                             /* Normal display mode on */
+
+          // Input: 8 buttons wired to GND (internal pull-ups)
+          // Refer to rg_input.h to see all available RG_KEY_* and RG_GAMEPAD_*_MAP types
           #define RG_GAMEPAD_GPIO_MAP {\
               {RG_KEY_UP,     .num = GPIO_NUM_4,  .pullup = 1, .level = 0},\
               {RG_KEY_DOWN,   .num = GPIO_NUM_5,  .pullup = 1, .level = 0},\
@@ -86,21 +144,40 @@ jobs:
               {RG_KEY_START,  .num = GPIO_NUM_40, .pullup = 1, .level = 0},\
               {RG_KEY_SELECT, .num = GPIO_NUM_41, .pullup = 1, .level = 0},\
           }
-          EOF
+          // Only 8 buttons, so MENU and OPTION are combos
+          #define RG_GAMEPAD_VIRT_MAP {\
+              {RG_KEY_MENU,   .src = RG_KEY_SELECT | RG_KEY_START},\
+              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_A},\
+          }
 
-          cat >> "$TARGET_DIR/sdkconfig.defaults" << 'EOF'
-          CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
-          CONFIG_ESPTOOLPY_FLASHSIZE="8MB"
-          CONFIG_SPIRAM=y
-          CONFIG_SPIRAM_MODE_OCT=y
-          CONFIG_SPIRAM_SIZE=16777216
-          EOF
+          // Battery: none
+          // Status LED: none
 
-      - name: Build Retro-Go custom firmware image
-        run: python3 rg_tool.py --target my-s3-st7735 build-img
+          // SPI Display (ST7735)
+          #define RG_GPIO_LCD_MISO            GPIO_NUM_NC
+          #define RG_GPIO_LCD_MOSI            GPIO_NUM_11   // SDA
+          #define RG_GPIO_LCD_CLK             GPIO_NUM_12   // SCL
+          #define RG_GPIO_LCD_CS              GPIO_NUM_10
+          #define RG_GPIO_LCD_DC              GPIO_NUM_9    // A0 / DC
+          #define RG_GPIO_LCD_RST             GPIO_NUM_8
+          // #define RG_GPIO_LCD_BCKL         GPIO_NUM_NC
 
-      - name: Upload flashable .img artifact
-        uses: actions/upload-artifact@v4
+          // SPI SD card (shared SPI2_HOST bus)
+          #define RG_GPIO_SDSPI_MISO          GPIO_NUM_18
+          #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_11   // Shared SDA / MOSI
+          #define RG_GPIO_SDSPI_CLK           GPIO_NUM_12   // Shared SCL / SCLK
+          #define RG_GPIO_SDSPI_CS            GPIO_NUM_15
+          HEADER_EOF
+
+      - name: Build image
+        run: |
+          cd retro-go
+          . /opt/esp/idf/export.sh
+          python rg_tool.py --target=esp32-s3-st7735 build-img
+          ls -la *.img
+
+      - name: Upload image
+        uses: actions/upload-artifact@v7
         with:
-          name: retro-go-my-s3-st7735-img
-          path: "*.img"
+          name: retro-go-image
+          path: retro-go/*.img
