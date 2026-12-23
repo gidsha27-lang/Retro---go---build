@@ -13,9 +13,7 @@ jobs:
           rm -rf retro-go
           git init retro-go
           cd retro-go
-          REPO_HOST="github.com"
-          REPO_SLUG="ducalex/retro-go.git"
-          git remote add origin "https://${REPO_HOST}/${REPO_SLUG}"
+          git remote add origin https://github.com
           git fetch --depth 1 origin 4ced120669750ca7228fd0414211430c1d923166
           git checkout FETCH_HEAD
 
@@ -168,6 +166,106 @@ jobs:
           #define RG_GPIO_SDSPI_CLK           GPIO_NUM_12   // Shared SCL / SCLK
           #define RG_GPIO_SDSPI_CS            GPIO_NUM_15
           HEADER_EOF
+
+      - name: Sharper Game Boy text (1:1 crop instead of blurry scaling)
+        run: |
+          cd retro-go
+          cat > /tmp/crop_patch.py <<'CROP_EOF'
+          from pathlib import Path
+
+          p = Path("components/retro-go/rg_display.c")
+          s = p.read_text()
+
+          # 1) Oversized images are cropped 1:1 around the centre instead of overflowing the screen
+          old = """    // Everything works better when we use even dimensions!
+              new_width &= ~1;
+              new_height &= ~1;
+
+              display.viewport.left = (screen_width - new_width) / 2;
+              display.viewport.top = (screen_height - new_height) / 2;
+              display.viewport.width = new_width;
+              display.viewport.height = new_height;
+
+              display.viewport.step_x = (float)src_width / display.viewport.width;
+              display.viewport.step_y = (float)src_height / display.viewport.height;
+
+              display.viewport.filter_x = (config.filter == RG_DISPLAY_FILTER_HORIZ || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (display.viewport.width % src_width) != 0);
+              display.viewport.filter_y = (config.filter == RG_DISPLAY_FILTER_VERT || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (display.viewport.height % src_height) != 0);
+
+              memset(screen_line_checksum, 0, sizeof(screen_line_checksum));
+
+              for (int x = 0; x < screen_width; ++x)
+                  map_viewport_to_source_x[x] = FLOAT_TO_INT(x * display.viewport.step_x);
+              for (int y = 0; y < screen_height; ++y)
+                  map_viewport_to_source_y[y] = FLOAT_TO_INT(y * display.viewport.step_y);
+          """
+          new = """    // Everything works better when we use even dimensions!
+              new_width &= ~1;
+              new_height &= ~1;
+
+              // If the image is bigger than the screen, show a sharp 1:1 crop of its centre
+              // (for example Game Boy 160x144 on a 160x128 screen loses one tile row at the top and bottom).
+              const int full_width = new_width;
+              const int full_height = new_height;
+              int crop_x = 0, crop_y = 0;
+              if (new_width > screen_width)
+              {
+                  crop_x = (new_width - screen_width) / 2;
+                  new_width = screen_width;
+              }
+              if (new_height > screen_height)
+              {
+                  crop_y = (new_height - screen_height) / 2;
+                  new_height = screen_height;
+              }
+
+              display.viewport.left = (screen_width - new_width) / 2;
+              display.viewport.top = (screen_height - new_height) / 2;
+              display.viewport.width = new_width;
+              display.viewport.height = new_height;
+
+              display.viewport.step_x = (float)src_width / full_width;
+              display.viewport.step_y = (float)src_height / full_height;
+
+              display.viewport.filter_x = (config.filter == RG_DISPLAY_FILTER_HORIZ || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (full_width % src_width) != 0);
+              display.viewport.filter_y = (config.filter == RG_DISPLAY_FILTER_VERT || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (full_height % src_height) != 0);
+
+              memset(screen_line_checksum, 0, sizeof(screen_line_checksum));
+
+              for (int x = 0; x < screen_width; ++x)
+                  map_viewport_to_source_x[x] = RG_MIN(FLOAT_TO_INT((x + crop_x) * display.viewport.step_x), src_width - 1);
+              for (int y = 0; y < screen_height; ++y)
+                  map_viewport_to_source_y[y] = RG_MIN(FLOAT_TO_INT((y + crop_y) * display.viewport.step_y), src_height - 1);
+          """
+          assert old in s
+          s = s.replace(old, new, 1)
+
+          # 2) Game Boy / Game Boy Color default to "Off" (1:1, no blur). Everything else keeps "Fit".
+          old = "void rg_display_init(void)\n{"
+          new = """static int default_scaling(void)
+          {
+              const char *ns = rg_system_get_app()->configNs;
+              if (ns && (strcmp(ns, "gb") == 0 || strcmp(ns, "gbc") == 0))
+                  return RG_DISPLAY_SCALING_OFF;
+              return RG_DISPLAY_SCALING_FIT;
+          }
+
+          void rg_display_init(void)
+          {"""
+          assert old in s
+          s = s.replace(old, new, 1)
+          old = ".scaling = rg_settings_get_number(NS_APP, SETTING_SCALING, RG_DISPLAY_SCALING_FIT),"
+          assert old in s
+          s = s.replace(old, ".scaling = rg_settings_get_number(NS_APP, SETTING_SCALING, default_scaling()),", 1)
+          p.write_text(s)
+          print("crop patch applied")
+
+          CROP_EOF
+          python3 /tmp/crop_patch.py
 
       - name: Build image
         run: |
