@@ -102,7 +102,7 @@ jobs:
 
           // Landscape MADCTL = (RG_SCREEN_ROTATION << 5) | (RG_SCREEN_RGB_BGR ? 0x08 : 0)
           // If the picture is mirrored/upside down try ROTATION 3, 5, 6 or 0..7. If red and blue are swapped set RGB_BGR to 1.
-          #define RG_SCREEN_ROTATION          5
+          #define RG_SCREEN_ROTATION          3
           #define RG_SCREEN_RGB_BGR           0
           // Pixel offset inside the controller RAM. Black tab = 0,0. Green tab usually needs X=1, Y=2 (landscape).
           #define RG_SCREEN_OFFSET_X          0
