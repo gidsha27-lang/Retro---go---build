@@ -267,6 +267,223 @@ jobs:
           CROP_EOF
           python3 /tmp/crop_patch.py
 
+      - name: Per-game button remapping menu
+        run: |
+          cd retro-go
+          cat > /tmp/remap_patch.py <<'REMAP_EOF'
+          from pathlib import Path
+
+          # ---------- rg_input.h ----------
+          p = Path("components/retro-go/rg_input.h")
+          s = p.read_text()
+          old = "bool rg_input_key_is_present(rg_key_t mask);\n"
+          assert old in s
+          new = old + """
+          // Per-game button remapping. Slots are: Up, Down, Left, Right, A, B, Start, Select.
+          // Pressing physical button <src> acts as button <dst> (identity = unchanged).
+          #define RG_REMAP_COUNT 8
+          void rg_input_set_remap(int src, int dst);
+          int rg_input_get_remap(int src);
+          const char *rg_input_get_remap_name(int index);
+          void rg_input_reset_remap(void);
+          void rg_input_pause_remap(bool pause);
+          void rg_input_load_remap(void);
+          """
+          p.write_text(s.replace(old, new, 1))
+
+          # ---------- rg_input.c ----------
+          p = Path("components/retro-go/rg_input.c")
+          s = p.read_text()
+          old = "static void input_task(void *arg)\n{"
+          assert old in s
+          new = """// ---- Per-game button remapping ----
+          #define SETTING_BUTTON_MAP "ButtonMap"
+          static const rg_key_t remap_keys[RG_REMAP_COUNT] = {
+              RG_KEY_UP, RG_KEY_DOWN, RG_KEY_LEFT, RG_KEY_RIGHT, RG_KEY_A, RG_KEY_B, RG_KEY_START, RG_KEY_SELECT,
+          };
+          static const char *const remap_names[RG_REMAP_COUNT] = {
+              "Up", "Down", "Left", "Right", "A", "B", "Start", "Select",
+          };
+          static volatile uint8_t remap_dst[RG_REMAP_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7};
+          static volatile bool remap_active = false;
+          static volatile int remap_paused = 0;
+
+          static void remap_update_active(void)
+          {
+              bool active = false;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  active |= (remap_dst[i] != i);
+              remap_active = active;
+          }
+
+          void rg_input_set_remap(int src, int dst)
+          {
+              if (src < 0 || src >= RG_REMAP_COUNT || dst < 0 || dst >= RG_REMAP_COUNT)
+                  return;
+              remap_dst[src] = dst;
+              remap_update_active();
+          }
+
+          int rg_input_get_remap(int src)
+          {
+              return (src >= 0 && src < RG_REMAP_COUNT) ? remap_dst[src] : 0;
+          }
+
+          const char *rg_input_get_remap_name(int index)
+          {
+              return (index >= 0 && index < RG_REMAP_COUNT) ? remap_names[index] : "?";
+          }
+
+          void rg_input_reset_remap(void)
+          {
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  remap_dst[i] = i;
+              remap_update_active();
+          }
+
+          // Menus must always see the real buttons, otherwise a bad mapping could lock you out of the menu
+          void rg_input_pause_remap(bool pause)
+          {
+              if (pause)
+                  remap_paused++;
+              else if (remap_paused > 0)
+                  remap_paused--;
+          }
+
+          void rg_input_load_remap(void)
+          {
+              rg_input_reset_remap();
+              const rg_app_t *app = rg_system_get_app();
+              if (app->isLauncher || !app->romPath || !app->romPath[0])
+                  return;
+              if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))
+                  return;
+              uint32_t packed = (uint32_t)rg_settings_get_number(NS_FILE, SETTING_BUTTON_MAP, 0);
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  remap_dst[i] = (packed >> (3 * i)) & 7;
+              remap_update_active();
+          }
+
+          static uint32_t apply_remap(uint32_t state)
+          {
+              if (!remap_active || remap_paused > 0)
+                  return state;
+              uint32_t mask = 0;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  mask |= remap_keys[i];
+              uint32_t out = state & ~mask;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+              {
+                  if (state & remap_keys[i])
+                      out |= remap_keys[remap_dst[i]];
+              }
+              return out;
+          }
+
+          static void input_task(void *arg)
+          {"""
+          s = s.replace(old, new, 1)
+          old = "            gamepad_state = local_gamepad_state;\n"
+          assert old in s
+          s = s.replace(old, "            gamepad_state = apply_remap(local_gamepad_state);\n", 1)
+          p.write_text(s)
+
+          # ---------- rg_system.c : load the saved mapping once the ROM path is known ----------
+          p = Path("components/retro-go/rg_system.c")
+          s = p.read_text()
+          old = '    app.romPath = app.bootArgs ?: ""; // For whatever reason some of our code isn\'t NULL-aware, sigh..\n'
+          assert old in s
+          s = s.replace(old, old + "    rg_input_load_remap();\n", 1)
+          p.write_text(s)
+
+          # ---------- rg_gui.c : menus never see remapped buttons + "Buttons" menu ----------
+          p = Path("components/retro-go/rg_gui.c")
+          s = p.read_text()
+          old = "intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, int selected_index)\n{"
+          assert old in s
+          new = """static intptr_t rg_gui_dialog_impl(const char *title, const rg_gui_option_t *options_const, int selected_index);
+
+          intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, int selected_index)
+          {
+              rg_input_pause_remap(true);
+              intptr_t result = rg_gui_dialog_impl(title, options_const, selected_index);
+              rg_input_pause_remap(false);
+              return result;
+          }
+
+          static intptr_t rg_gui_dialog_impl(const char *title, const rg_gui_option_t *options_const, int selected_index)
+          {"""
+          s = s.replace(old, new, 1)
+
+          old = "static rg_gui_event_t show_clock_cb(rg_gui_option_t *option, rg_gui_event_t event)\n{"
+          assert old in s
+          new = """static void button_remap_save(void)
+          {
+              uint32_t packed = 0;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  packed |= ((uint32_t)rg_input_get_remap(i) & 7) << (3 * i);
+              rg_settings_set_number(NS_FILE, "ButtonMap", packed);
+          }
+
+          static rg_gui_event_t button_remap_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              int src = (int)option->arg;
+              int dst = rg_input_get_remap(src);
+              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+              {
+                  dst = (dst + (event == RG_DIALOG_NEXT ? 1 : RG_REMAP_COUNT - 1)) % RG_REMAP_COUNT;
+                  rg_input_set_remap(src, dst);
+                  button_remap_save();
+              }
+              strcpy(option->value, rg_input_get_remap_name(dst));
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t button_remap_reset_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  rg_input_reset_remap();
+                  rg_settings_delete(NS_FILE, "ButtonMap");
+                  return RG_DIALOG_REDRAW;
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t button_remap_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  const rg_gui_option_t options[] = {
+                      {0, _("UP ->"),     "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {1, _("DOWN ->"),   "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {2, _("LEFT ->"),   "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {3, _("RIGHT ->"),  "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {4, _("A ->"),      "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {5, _("B ->"),      "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {6, _("START ->"),  "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {7, _("SELECT ->"), "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      RG_DIALOG_SEPARATOR,
+                      {0, _("Reset to default"),      NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_reset_cb},
+                      RG_DIALOG_END,
+                  };
+                  rg_gui_dialog(_("Buttons (this game)"), options, 0);
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          """ + old
+          s = s.replace(old, new, 1)
+
+          old = """        {0, _(\"Speed\"),         \"-\", RG_DIALOG_FLAG_NORMAL, &speedup_update_cb},\n"""
+          assert old in s
+          s = s.replace(old, old + """        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n""", 1)
+          p.write_text(s)
+          print("remap patch applied")
+
+          REMAP_EOF
+          python3 /tmp/remap_patch.py
+
       - name: Build image
         run: |
           cd retro-go
