@@ -13,7 +13,7 @@ jobs:
           rm -rf retro-go
           git init retro-go
           cd retro-go
-          git remote add origin https://github.com
+          git remote add origin https://github.com/ducalex/retro-go.git
           git fetch --depth 1 origin 4ced120669750ca7228fd0414211430c1d923166
           git checkout FETCH_HEAD
 
@@ -275,7 +275,7 @@ jobs:
           ls -la *.img
 
       - name: Upload image
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: retro-go-image
           path: retro-go/*.img
