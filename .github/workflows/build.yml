@@ -77,7 +77,7 @@ jobs:
           #define RG_TARGET_NAME             "ESP32-S3-ST7735"
 
           // NOTE (N16R8): GPIO26-37 are used internally by flash/octal PSRAM, GPIO19/20 = USB, GPIO43/44 = UART0.
-          // Do not use any of those. GPIO0/3/45/46 are strapping pins, avoided here as well.
+          // Do not use any of those. GPIO45 is a strapping pin but is safe here as a button to GND (low = its default).
 
           // Storage (built-in microSD sharing SPI2_HOST with the ST7735 TFT)
           #define RG_STORAGE_ROOT             "/sd"
@@ -134,13 +134,13 @@ jobs:
           // Refer to rg_input.h to see all available RG_KEY_* and RG_GAMEPAD_*_MAP types
           #define RG_GAMEPAD_GPIO_MAP {\
               {RG_KEY_UP,     .num = GPIO_NUM_4,  .pullup = 1, .level = 0},\
-              {RG_KEY_DOWN,   .num = GPIO_NUM_5,  .pullup = 1, .level = 0},\
-              {RG_KEY_LEFT,   .num = GPIO_NUM_6,  .pullup = 1, .level = 0},\
-              {RG_KEY_RIGHT,  .num = GPIO_NUM_7,  .pullup = 1, .level = 0},\
-              {RG_KEY_A,      .num = GPIO_NUM_1,  .pullup = 1, .level = 0},\
-              {RG_KEY_B,      .num = GPIO_NUM_2,  .pullup = 1, .level = 0},\
-              {RG_KEY_START,  .num = GPIO_NUM_40, .pullup = 1, .level = 0},\
-              {RG_KEY_SELECT, .num = GPIO_NUM_41, .pullup = 1, .level = 0},\
+              {RG_KEY_DOWN,   .num = GPIO_NUM_6,  .pullup = 1, .level = 0},\
+              {RG_KEY_LEFT,   .num = GPIO_NUM_15, .pullup = 1, .level = 0},\
+              {RG_KEY_RIGHT,  .num = GPIO_NUM_17, .pullup = 1, .level = 0},\
+              {RG_KEY_A,      .num = GPIO_NUM_38, .pullup = 1, .level = 0},\
+              {RG_KEY_B,      .num = GPIO_NUM_48, .pullup = 1, .level = 0},\
+              {RG_KEY_START,  .num = GPIO_NUM_21, .pullup = 1, .level = 0},\
+              {RG_KEY_SELECT, .num = GPIO_NUM_45, .pullup = 1, .level = 0},\
           }
           // Only 8 buttons, so MENU and OPTION are combos
           #define RG_GAMEPAD_VIRT_MAP {\
@@ -153,18 +153,18 @@ jobs:
 
           // SPI Display (ST7735)
           #define RG_GPIO_LCD_MISO            GPIO_NUM_NC
-          #define RG_GPIO_LCD_MOSI            GPIO_NUM_11   // SDA
-          #define RG_GPIO_LCD_CLK             GPIO_NUM_12   // SCL
-          #define RG_GPIO_LCD_CS              GPIO_NUM_10
-          #define RG_GPIO_LCD_DC              GPIO_NUM_9    // A0 / DC
-          #define RG_GPIO_LCD_RST             GPIO_NUM_8
+          #define RG_GPIO_LCD_MOSI            GPIO_NUM_41   // SDA
+          #define RG_GPIO_LCD_CLK             GPIO_NUM_40   // SCL
+          #define RG_GPIO_LCD_CS              GPIO_NUM_1
+          #define RG_GPIO_LCD_DC              GPIO_NUM_42   // A0 / DC
+          #define RG_GPIO_LCD_RST             GPIO_NUM_2
           // #define RG_GPIO_LCD_BCKL         GPIO_NUM_NC
 
           // SPI SD card (shared SPI2_HOST bus)
-          #define RG_GPIO_SDSPI_MISO          GPIO_NUM_18
-          #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_11   // Shared SDA / MOSI
-          #define RG_GPIO_SDSPI_CLK           GPIO_NUM_12   // Shared SCL / SCLK
-          #define RG_GPIO_SDSPI_CS            GPIO_NUM_15
+          #define RG_GPIO_SDSPI_MISO          GPIO_NUM_47
+          #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_41   // Shared SDA / MOSI
+          #define RG_GPIO_SDSPI_CLK           GPIO_NUM_40   // Shared SCL / SCLK
+          #define RG_GPIO_SDSPI_CS            GPIO_NUM_39
           HEADER_EOF
 
       - name: Sharper Game Boy text (1:1 crop instead of blurry scaling)
@@ -483,6 +483,275 @@ jobs:
 
           REMAP_EOF
           python3 /tmp/remap_patch.py
+
+      - name: Extra features (screen fixes menu, turbo A/B, button test)
+        run: |
+          cd retro-go
+          cat > /tmp/features_patch.py <<'FEATURES_EOF'
+          from pathlib import Path
+
+          def edit(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old[:60])
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+
+          RG = "components/retro-go/"
+
+          # ---------------- target config: switch the runtime screen tweaks on ----------------
+          cfg = Path(RG + "targets/esp32-s3-st7735/config.h")
+          cfg.write_text(cfg.read_text().rstrip("\n") + "\n\n// Runtime screen fixes menu (flip 180, RGB/BGR, invert, gamma)\n#define RG_SCREEN_PANEL_TWEAKS\n")
+
+          # ---------------- ST7735 driver: apply orientation / colour tweaks at runtime ----------------
+          edit(RG + "drivers/display/ili9341.h", [(
+          "static void lcd_deinit(void)\n{",
+          """#ifdef RG_SCREEN_PANEL_TWEAKS
+          // Runtime panel tweaks (Options > Screen fixes). XOR 6 flips MX and MY = a 180 degree turn.
+          static void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma)
+          {
+              const int rotation = RG_SCREEN_ROTATION ^ (flip ? 6 : 0);
+              const int bgr_bit = (RG_SCREEN_RGB_BGR ? 1 : 0) ^ (bgr ? 1 : 0);
+              ILI9341_CMD(0x36, (bgr_bit ? 0x08 : 0x00) | (rotation << 5));
+              ILI9341_CMD(invert ? 0x21 : 0x20);
+              if (alt_gamma)
+              {
+                  ILI9341_CMD(0xE0, 0x04, 0x22, 0x07, 0x0A, 0x2E, 0x30, 0x25, 0x2A, 0x28, 0x26, 0x2E, 0x3A, 0x00, 0x01, 0x03, 0x13);
+                  ILI9341_CMD(0xE1, 0x04, 0x16, 0x06, 0x0D, 0x2D, 0x26, 0x23, 0x27, 0x27, 0x25, 0x2D, 0x3B, 0x00, 0x01, 0x04, 0x13);
+              }
+              else
+              {
+                  ILI9341_CMD(0xE0, 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2d, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10);
+                  ILI9341_CMD(0xE1, 0x03, 0x1d, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10);
+              }
+          }
+          #endif
+
+          static void lcd_deinit(void)
+          {""")])
+
+          # ---------------- rg_display.c / .h ----------------
+          edit(RG + "rg_display.c", [
+          ("static void lcd_set_rotation(int rotation);\n",
+           "static void lcd_set_rotation(int rotation);\n#ifdef RG_SCREEN_PANEL_TWEAKS\nstatic void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma);\n#endif\n"),
+          ("static int default_scaling(void)\n{",
+          """#ifdef RG_SCREEN_PANEL_TWEAKS
+          static int panel_opts[4];
+          static const char *const panel_keys[4] = {"PanelFlip", "PanelBGR", "PanelInvert", "PanelGamma"};
+
+          static void panel_apply(void)
+          {
+              lcd_apply_panel(panel_opts[0], panel_opts[1], panel_opts[2], panel_opts[3]);
+          }
+
+          static void panel_load(void)
+          {
+              for (int i = 0; i < 4; ++i)
+                  panel_opts[i] = rg_settings_get_number(NS_GLOBAL, panel_keys[i], 0) ? 1 : 0;
+              panel_apply();
+          }
+
+          int rg_display_get_panel(int option)
+          {
+              return (option >= 0 && option < 4) ? panel_opts[option] : 0;
+          }
+
+          void rg_display_set_panel(int option, int value)
+          {
+              if (option < 0 || option >= 4)
+                  return;
+              panel_opts[option] = value ? 1 : 0;
+              rg_settings_set_number(NS_GLOBAL, panel_keys[option], panel_opts[option]);
+              panel_apply();
+          }
+          #else
+          static void panel_load(void) {}
+          int rg_display_get_panel(int option) { return 0; }
+          void rg_display_set_panel(int option, int value) {}
+          #endif
+
+          static int default_scaling(void)
+          {"""),
+          ("    lcd_init();\n    rg_display_clear(C_BLACK);\n",
+           "    lcd_init();\n    panel_load();\n    rg_display_clear(C_BLACK);\n"),
+          ])
+          edit(RG + "rg_display.h", [(
+          "void rg_display_set_custom_zoom(double factor);\n",
+          "void rg_display_set_custom_zoom(double factor);\n// Runtime panel tweaks: 0 = flip 180, 1 = RGB/BGR, 2 = invert colours, 3 = alternative gamma\nint rg_display_get_panel(int option);\nvoid rg_display_set_panel(int option, int value);\n")])
+
+          # ---------------- rg_input: turbo A / B ----------------
+          edit(RG + "rg_input.h", [(
+          "void rg_input_load_remap(void);\n",
+          "void rg_input_load_remap(void);\n// Turbo (rapid fire) while a key is held; saved per game\nvoid rg_input_set_turbo(rg_key_t key, bool enabled);\nbool rg_input_get_turbo(rg_key_t key);\n")])
+          edit(RG + "rg_input.c", [
+          ("static volatile int remap_paused = 0;\n",
+           "static volatile int remap_paused = 0;\nstatic volatile uint32_t turbo_keys = 0;\n"),
+          ("    rg_input_reset_remap();\n    const rg_app_t *app = rg_system_get_app();\n",
+           "    rg_input_reset_remap();\n    turbo_keys = 0;\n    const rg_app_t *app = rg_system_get_app();\n"),
+          ("    if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))\n        return;\n",
+           "    turbo_keys = (uint32_t)rg_settings_get_number(NS_FILE, \"TurboKeys\", 0);\n    if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))\n        return;\n"),
+          ("static uint32_t apply_remap(uint32_t state)\n{\n    if (!remap_active || remap_paused > 0)\n        return state;\n",
+           "static uint32_t apply_remap_keys(uint32_t state)\n{\n    if (!remap_active)\n        return state;\n"),
+          ("static void input_task(void *arg)\n{",
+          """void rg_input_set_turbo(rg_key_t key, bool enabled)
+          {
+              if (enabled)
+                  turbo_keys |= key;
+              else
+                  turbo_keys &= ~(uint32_t)key;
+          }
+
+          bool rg_input_get_turbo(rg_key_t key)
+          {
+              return (turbo_keys & key) != 0;
+          }
+
+          static uint32_t apply_remap(uint32_t state)
+          {
+              if (remap_paused > 0)
+                  return state;
+              state = apply_remap_keys(state);
+              uint32_t turbo = turbo_keys;
+              // While a turbo key is held it is released and pressed again about 12 times per second
+              if (turbo && (state & turbo) && ((rg_system_timer() / 40000) & 1))
+                  state &= ~turbo;
+              return state;
+          }
+
+          static void input_task(void *arg)
+          {"""),
+          ])
+
+          # ---------------- rg_gui.c : menus ----------------
+          edit(RG + "rg_gui.c", [
+          ("static void button_remap_save(void)\n{",
+          """static void turbo_save(void)
+          {
+              uint32_t mask = (rg_input_get_turbo(RG_KEY_A) ? RG_KEY_A : 0) | (rg_input_get_turbo(RG_KEY_B) ? RG_KEY_B : 0);
+              if (mask)
+                  rg_settings_set_number(NS_FILE, "TurboKeys", mask);
+              else
+                  rg_settings_delete(NS_FILE, "TurboKeys");
+          }
+
+          static rg_gui_event_t turbo_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              rg_key_t key = (rg_key_t)option->arg;
+              bool on = rg_input_get_turbo(key);
+              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+              {
+                  on = !on;
+                  rg_input_set_turbo(key, on);
+                  turbo_save();
+              }
+              strcpy(option->value, on ? "On" : "Off");
+              return RG_DIALOG_VOID;
+          }
+
+          static void button_test_draw(uint32_t state)
+          {
+              static const struct { const char *name; uint32_t key; } keys[8] = {
+                  {"UP", RG_KEY_UP}, {"DOWN", RG_KEY_DOWN}, {"LEFT", RG_KEY_LEFT}, {"RIGHT", RG_KEY_RIGHT},
+                  {"A", RG_KEY_A}, {"B", RG_KEY_B}, {"START", RG_KEY_START}, {"SELECT", RG_KEY_SELECT},
+              };
+              rg_gui_draw_rect(0, 0, RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, 0, 0, C_BLACK);
+              rg_gui_draw_text(RG_GUI_CENTER, 2, 0, "Button test", C_WHITE, C_BLACK, 0);
+              for (int i = 0; i < 8; ++i)
+              {
+                  bool down = (state & keys[i].key) != 0;
+                  int x = 6 + (i / 4) * 78;
+                  int y = 20 + (i % 4) * 18;
+                  rg_gui_draw_text(x, y, 70, keys[i].name, down ? C_BLACK : C_WHITE, down ? C_LIME : C_DIM_GRAY, RG_TEXT_ALIGN_CENTER);
+              }
+              rg_gui_draw_text(RG_GUI_CENTER, RG_SCREEN_HEIGHT - 18, 0, "SELECT+START = exit", C_GRAY, C_BLACK, 0);
+          }
+
+          static rg_gui_event_t button_test_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+                  uint32_t last = 0xFFFFFFFF;
+                  while (true)
+                  {
+                      uint32_t state = rg_input_read_gamepad();
+                      if (state & RG_KEY_MENU)
+                          break;
+                      if (state != last)
+                      {
+                          button_test_draw(state);
+                          last = state;
+                      }
+                      rg_task_delay(20);
+                  }
+                  rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+                  return RG_DIALOG_REDRAW;
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t turbo_test_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  const rg_gui_option_t options[] = {
+                      {RG_KEY_A, _("Turbo A"),     "-",  RG_DIALOG_FLAG_NORMAL, &turbo_opt_cb},
+                      {RG_KEY_B, _("Turbo B"),     "-",  RG_DIALOG_FLAG_NORMAL, &turbo_opt_cb},
+                      RG_DIALOG_SEPARATOR,
+                      {0,        _("Button test"), NULL, RG_DIALOG_FLAG_NORMAL, &button_test_cb},
+                      RG_DIALOG_END,
+                  };
+                  rg_gui_dialog(_("Turbo & test"), options, 0);
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          #ifdef RG_SCREEN_PANEL_TWEAKS
+          static rg_gui_event_t panel_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              static const char *const names[4][2] = {{"Off", "On"}, {"RGB", "BGR"}, {"Off", "On"}, {"Normal", "Alt"}};
+              int idx = (int)option->arg;
+              int value = rg_display_get_panel(idx);
+              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+              {
+                  value = !value;
+                  rg_display_set_panel(idx, value);
+              }
+              strcpy(option->value, names[idx][value ? 1 : 0]);
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t panel_fix_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  const rg_gui_option_t options[] = {
+                      {0, _("Flip 180"), "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      {1, _("Colors"),   "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      {2, _("Invert"),   "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      {3, _("Gamma"),    "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      RG_DIALOG_END,
+                  };
+                  rg_gui_dialog(_("Screen fixes"), options, 0);
+              }
+              return RG_DIALOG_VOID;
+          }
+          #endif
+
+          static void button_remap_save(void)
+          {"""),
+          ("        rg_input_reset_remap();\n        rg_settings_delete(NS_FILE, \"ButtonMap\");\n",
+           "        rg_input_reset_remap();\n        rg_input_set_turbo(RG_KEY_A, false);\n        rg_input_set_turbo(RG_KEY_B, false);\n        rg_settings_delete(NS_FILE, \"ButtonMap\");\n        rg_settings_delete(NS_FILE, \"TurboKeys\");\n"),
+          ("        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n",
+           "        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n        {0, _(\"Turbo & test\"),  NULL, RG_DIALOG_FLAG_NORMAL, &turbo_test_cb},\n        #ifdef RG_SCREEN_PANEL_TWEAKS\n        {0, _(\"Screen fixes\"),  NULL, RG_DIALOG_FLAG_NORMAL, &panel_fix_cb},\n        #endif\n"),
+          ("        {0, _(\"Language\"),      \"-\", RG_DIALOG_FLAG_NORMAL, &language_cb},\n",
+           "        {0, _(\"Language\"),      \"-\", RG_DIALOG_FLAG_NORMAL, &language_cb},\n        #ifdef RG_SCREEN_PANEL_TWEAKS\n        {0, _(\"Screen fixes\"),  NULL, RG_DIALOG_FLAG_NORMAL, &panel_fix_cb},\n        #endif\n"),
+          ])
+          print("features patch applied")
+
+          FEATURES_EOF
+          python3 /tmp/features_patch.py
 
       - name: Build image
         run: |
