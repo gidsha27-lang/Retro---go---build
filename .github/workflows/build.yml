@@ -77,7 +77,7 @@ jobs:
           #define RG_TARGET_NAME             "ESP32-S3-ST7735"
 
           // NOTE (N16R8): GPIO26-37 are used internally by flash/octal PSRAM, GPIO19/20 = USB, GPIO43/44 = UART0.
-          // Do not use any of those. GPIO45 is a strapping pin but is safe here as a button to GND (low = its default).
+          // Do not use any of those. GPIO0/3/45/46 are strapping pins and are not used.
 
           // Storage (built-in microSD sharing SPI2_HOST with the ST7735 TFT)
           #define RG_STORAGE_ROOT             "/sd"
@@ -137,10 +137,10 @@ jobs:
               {RG_KEY_DOWN,   .num = GPIO_NUM_6,  .pullup = 1, .level = 0},\
               {RG_KEY_LEFT,   .num = GPIO_NUM_15, .pullup = 1, .level = 0},\
               {RG_KEY_RIGHT,  .num = GPIO_NUM_17, .pullup = 1, .level = 0},\
-              {RG_KEY_A,      .num = GPIO_NUM_38, .pullup = 1, .level = 0},\
-              {RG_KEY_B,      .num = GPIO_NUM_48, .pullup = 1, .level = 0},\
-              {RG_KEY_START,  .num = GPIO_NUM_21, .pullup = 1, .level = 0},\
-              {RG_KEY_SELECT, .num = GPIO_NUM_45, .pullup = 1, .level = 0},\
+              {RG_KEY_A,      .num = GPIO_NUM_8,  .pullup = 1, .level = 0},\
+              {RG_KEY_B,      .num = GPIO_NUM_9,  .pullup = 1, .level = 0},\
+              {RG_KEY_START,  .num = GPIO_NUM_11, .pullup = 1, .level = 0},\
+              {RG_KEY_SELECT, .num = GPIO_NUM_13, .pullup = 1, .level = 0},\
           }
           // Only 8 buttons, so MENU and OPTION are combos
           #define RG_GAMEPAD_VIRT_MAP {\
@@ -153,18 +153,19 @@ jobs:
 
           // SPI Display (ST7735)
           #define RG_GPIO_LCD_MISO            GPIO_NUM_NC
-          #define RG_GPIO_LCD_MOSI            GPIO_NUM_41   // SDA
-          #define RG_GPIO_LCD_CLK             GPIO_NUM_40   // SCL
-          #define RG_GPIO_LCD_CS              GPIO_NUM_1
-          #define RG_GPIO_LCD_DC              GPIO_NUM_42   // A0 / DC
-          #define RG_GPIO_LCD_RST             GPIO_NUM_2
+          #define RG_GPIO_LCD_MOSI            GPIO_NUM_1    // SDA
+          #define RG_GPIO_LCD_CLK             GPIO_NUM_42   // SCL
+          #define RG_GPIO_LCD_CS              GPIO_NUM_40
+          #define RG_GPIO_LCD_DC              GPIO_NUM_38   // A0 / DC
+          // TFT RESET pin is wired to 3V3 (the driver resets the panel with the 0x01 software reset command)
+          // #define RG_GPIO_LCD_RST          GPIO_NUM_NC
           // #define RG_GPIO_LCD_BCKL         GPIO_NUM_NC
 
           // SPI SD card (shared SPI2_HOST bus)
-          #define RG_GPIO_SDSPI_MISO          GPIO_NUM_47
-          #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_41   // Shared SDA / MOSI
-          #define RG_GPIO_SDSPI_CLK           GPIO_NUM_40   // Shared SCL / SCLK
-          #define RG_GPIO_SDSPI_CS            GPIO_NUM_39
+          #define RG_GPIO_SDSPI_MISO          GPIO_NUM_21
+          #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_1    // Shared SDA / MOSI
+          #define RG_GPIO_SDSPI_CLK           GPIO_NUM_42   // Shared SCL / SCLK
+          #define RG_GPIO_SDSPI_CS            GPIO_NUM_48
           HEADER_EOF
 
       - name: Sharper Game Boy text (1:1 crop instead of blurry scaling)
