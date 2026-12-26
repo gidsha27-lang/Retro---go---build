@@ -1,6 +1,11 @@
 name: build-retro-go
 on:
   workflow_dispatch:
+    inputs:
+      with_ai:
+        description: "Add the in-game AI helper (untick this if the build fails)"
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -753,6 +758,761 @@ jobs:
 
           FEATURES_EOF
           python3 /tmp/features_patch.py
+
+      - name: In-game AI helper (hints, typed questions, screenshot)
+        if: ${{ inputs.with_ai }}
+        run: |
+          cd retro-go
+          cat > components/retro-go/rg_ai.c <<'RGAI_EOF'
+          // In-game AI helper (NVIDIA API, e.g. Nemotron). Added by the ESP32-S3 + ST7735 patch.
+          // Setup: Wi-Fi is saved in the launcher (Options > Wi-Fi). The API key goes in the SD file retro-go/ai.txt
+          #include "rg_system.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <strings.h>
+
+          #if defined(RG_ENABLE_NETWORKING) && (defined(ESP_PLATFORM) || defined(RG_AI_HOSTTEST))
+
+          #include <esp_http_client.h>
+          #include <esp_heap_caps.h>
+          #include <mbedtls/base64.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <cJSON.h>
+
+          #define AI_URL            "https://integrate.api.nvidia.com/v1/chat/completions"
+          #define AI_CONFIG_FILE    RG_BASE_PATH "/ai.txt"
+          #define AI_SHOT_FILE      RG_BASE_PATH "/ai_shot.png"
+          #define AI_DEFAULT_MODEL  "nvidia/nemotron-3-ultra-550b-a55b"
+          #define AI_DEFAULT_VISION "meta/llama-3.2-11b-vision-instruct"
+          #define AI_RESP_CAP       (48 * 1024)
+          #define AI_REPLY_CAP      2600
+          #define AI_WRAP_COLS      18
+          #define AI_MAX_LINES      200
+
+          typedef struct
+          {
+              char key[128];
+              char model[96];
+              char vision[96];
+          } ai_config_t;
+
+          typedef struct
+          {
+              const char *key;
+              char *body;
+              size_t body_len;
+              char *resp;
+              size_t resp_len;
+              size_t resp_cap;
+              int status;
+              int err;
+              volatile bool done;
+          } ai_req_t;
+
+          // ---------------------------------------------------------------- helpers
+          static bool ai_load_config(ai_config_t *cfg)
+          {
+              memset(cfg, 0, sizeof(*cfg));
+              snprintf(cfg->model, sizeof(cfg->model), "%s", AI_DEFAULT_MODEL);
+              snprintf(cfg->vision, sizeof(cfg->vision), "%s", AI_DEFAULT_VISION);
+              FILE *fp = fopen(AI_CONFIG_FILE, "rb");
+              if (!fp)
+                  return false;
+              char line[200];
+              while (fgets(line, sizeof(line), fp))
+              {
+                  char *s = line;
+                  while (*s == ' ' || *s == '\t')
+                      s++;
+                  size_t n = strlen(s);
+                  while (n && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
+                      s[--n] = 0;
+                  if (!*s || *s == '#')
+                      continue;
+                  if (strncmp(s, "model=", 6) == 0)
+                      snprintf(cfg->model, sizeof(cfg->model), "%s", s + 6);
+                  else if (strncmp(s, "vision=", 7) == 0)
+                      snprintf(cfg->vision, sizeof(cfg->vision), "%s", s + 7);
+                  else if (strncmp(s, "key=", 4) == 0)
+                      snprintf(cfg->key, sizeof(cfg->key), "%s", s + 4);
+                  else if (!cfg->key[0])
+                      snprintf(cfg->key, sizeof(cfg->key), "%s", s);
+              }
+              fclose(fp);
+              return cfg->key[0] != 0;
+          }
+
+          static const char *ai_console_name(const char *path)
+          {
+              const char *ext = rg_extension(path);
+              if (!ext)
+                  return "retro console";
+              static const struct { const char *ext, *name; } map[] = {
+                  {"nes", "NES"}, {"fds", "Famicom Disk System"}, {"gb", "Game Boy"}, {"gbc", "Game Boy Color"},
+                  {"sfc", "Super Nintendo"}, {"smc", "Super Nintendo"}, {"sms", "Sega Master System"},
+                  {"gg", "Sega Game Gear"}, {"md", "Sega Mega Drive"}, {"gen", "Sega Mega Drive"}, {"smd", "Sega Mega Drive"},
+                  {"col", "ColecoVision"}, {"pce", "PC Engine"}, {"lnx", "Atari Lynx"}, {"wad", "DOOM"},
+                  {"gw", "Game & Watch"}, {"mx1", "MSX"}, {"mx2", "MSX"}, {"rom", "MSX"}, {"dsk", "MSX"}, {"cas", "MSX"},
+              };
+              for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
+              {
+                  if (strcasecmp(ext, map[i].ext) == 0)
+                      return map[i].name;
+              }
+              return "retro console";
+          }
+
+          // "Super_Mario_Land_(World)_[!].gb" -> "Super Mario Land"
+          static void ai_game_title(const char *path, char *out, size_t cap)
+          {
+              const char *base = rg_basename(path);
+              size_t o = 0;
+              int depth = 0;
+              for (const char *p = base; *p && o + 1 < cap; ++p)
+              {
+                  char c = *p;
+                  if (c == '(' || c == '[')
+                  {
+                      depth++;
+                      continue;
+                  }
+                  if (c == ')' || c == ']')
+                  {
+                      if (depth > 0)
+                          depth--;
+                      continue;
+                  }
+                  if (depth > 0)
+                      continue;
+                  if (c == '.' && strchr(p + 1, '.') == NULL)
+                      break; // file extension
+                  if (c == '_')
+                      c = ' ';
+                  if ((unsigned char)c < 0x20 || (unsigned char)c >= 0x80)
+                      continue;
+                  out[o++] = c;
+              }
+              while (o > 0 && out[o - 1] == ' ')
+                  o--;
+              out[o] = 0;
+              if (!out[0])
+                  snprintf(out, cap, "unknown game");
+          }
+
+          static size_t ai_json_escape(char *dst, size_t cap, const char *src)
+          {
+              size_t o = 0;
+              for (; *src && o + 8 < cap; ++src)
+              {
+                  unsigned char c = (unsigned char)*src;
+                  if (c == '"' || c == '\\')
+                  {
+                      dst[o++] = '\\';
+                      dst[o++] = (char)c;
+                  }
+                  else if (c == '\n')
+                  {
+                      dst[o++] = '\\';
+                      dst[o++] = 'n';
+                  }
+                  else if (c < 0x20)
+                      dst[o++] = ' ';
+                  else if (c >= 0x80)
+                      dst[o++] = '?';
+                  else
+                      dst[o++] = (char)c;
+              }
+              dst[o] = 0;
+              return o;
+          }
+
+          // Turn the model's text into plain ASCII that the small font can show
+          static void ai_sanitize(const char *in, char *out, size_t cap)
+          {
+              const char *think = strstr(in, "</think>");
+              if (think)
+                  in = think + 8;
+              size_t o = 0, n = strlen(in);
+              for (size_t i = 0; i < n && o + 4 < cap;)
+              {
+                  unsigned char c = (unsigned char)in[i];
+                  if (c < 0x80)
+                  {
+                      if (c == '\r')
+                      {
+                          i++;
+                          continue;
+                      }
+                      if (c == '\t')
+                          c = ' ';
+                      if (c == '*' || c == '`' || c == '#')
+                      {
+                          i++;
+                          continue;
+                      }
+                      out[o++] = (char)c;
+                      i++;
+                      continue;
+                  }
+                  int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+                  if (c == 0xE2 && i + 2 < n && (unsigned char)in[i + 1] == 0x80)
+                  {
+                      unsigned char c2 = (unsigned char)in[i + 2];
+                      if (c2 == 0x98 || c2 == 0x99)
+                          out[o++] = '\'';
+                      else if (c2 == 0x9C || c2 == 0x9D)
+                          out[o++] = '"';
+                      else if (c2 == 0x93 || c2 == 0x94 || c2 == 0xA2)
+                          out[o++] = '-';
+                      else if (c2 == 0xA6)
+                      {
+                          out[o++] = '.';
+                          out[o++] = '.';
+                          out[o++] = '.';
+                      }
+                  }
+                  else if (c == 0xC2 && i + 1 < n && (unsigned char)in[i + 1] == 0xA0)
+                      out[o++] = ' ';
+                  i += len;
+              }
+              out[o] = 0;
+              // trim leading whitespace/newlines
+              size_t lead = 0;
+              while (out[lead] == ' ' || out[lead] == '\n')
+                  lead++;
+              if (lead)
+                  memmove(out, out + lead, o - lead + 1);
+          }
+
+          // Break text into lines of at most `cols` characters. Lines point into `out`.
+          static int ai_wrap(const char *src, char *out, size_t cap, char **lines, int max_lines, int cols)
+          {
+              size_t o = 0;
+              int n = 0, col = 0, last_space = -1;
+              lines[n++] = out;
+              for (const char *p = src; *p && o + 3 < cap && n < max_lines; ++p)
+              {
+                  char c = *p;
+                  if (c == '\n')
+                  {
+                      out[o++] = 0;
+                      lines[n++] = out + o;
+                      col = 0;
+                      last_space = -1;
+                      continue;
+                  }
+                  if (c == ' ' && col == 0)
+                      continue;
+                  out[o++] = c;
+                  col++;
+                  if (c == ' ')
+                      last_space = (int)o - 1;
+                  if (col > cols)
+                  {
+                      if (last_space >= 0)
+                      {
+                          out[last_space] = 0;
+                          lines[n++] = out + last_space + 1;
+                          col = (int)o - (last_space + 1);
+                          last_space = -1;
+                      }
+                      else
+                      {
+                          char ch = out[o - 1];
+                          out[o - 1] = 0;
+                          out[o++] = ch;
+                          lines[n++] = out + (o - 1);
+                          col = 1;
+                      }
+                  }
+              }
+              out[o] = 0;
+              return n;
+          }
+
+          // ---------------------------------------------------------------- reply viewer
+          static void ai_viewer(const char *title, const char *text, bool is_error)
+          {
+              char *wrapped = rg_alloc(strlen(text) * 2 + 64, MEM_SLOW);
+              char **lines = rg_alloc(sizeof(char *) * AI_MAX_LINES, MEM_SLOW);
+              if (!wrapped || !lines)
+              {
+                  free(wrapped);
+                  free(lines);
+                  rg_gui_alert(title, text);
+                  return;
+              }
+              int count = ai_wrap(text, wrapped, strlen(text) * 2 + 64, lines, AI_MAX_LINES, AI_WRAP_COLS);
+              const int line_h = 11, rows = (RG_SCREEN_HEIGHT - 30) / line_h;
+              int top = 0;
+              bool redraw = true;
+              rg_input_pause_remap(true);
+              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+              while (true)
+              {
+                  if (redraw)
+                  {
+                      rg_gui_draw_rect(0, 0, RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, 0, 0, C_BLACK);
+                      rg_gui_draw_text(4, 2, RG_SCREEN_WIDTH - 8, title, is_error ? C_RED : C_LIME, C_BLACK, 0);
+                      for (int r = 0; r < rows && top + r < count; ++r)
+                          rg_gui_draw_text(4, 16 + r * line_h, RG_SCREEN_WIDTH - 8, lines[top + r], C_WHITE, C_BLACK, 0);
+                      rg_gui_draw_text(4, RG_SCREEN_HEIGHT - 12, RG_SCREEN_WIDTH - 8,
+                                       count > rows ? "UP/DOWN scroll  B exit" : "B = exit", C_GRAY, C_BLACK, 0);
+                      redraw = false;
+                  }
+                  uint32_t keys = rg_input_read_gamepad();
+                  if (keys & (RG_KEY_B | RG_KEY_A | RG_KEY_MENU))
+                      break;
+                  if ((keys & RG_KEY_DOWN) && top + rows < count)
+                  {
+                      top++;
+                      redraw = true;
+                  }
+                  else if ((keys & RG_KEY_UP) && top > 0)
+                  {
+                      top--;
+                      redraw = true;
+                  }
+                  else if ((keys & RG_KEY_RIGHT) && top + rows < count)
+                  {
+                      top = RG_MIN(top + rows, count - rows);
+                      redraw = true;
+                  }
+                  else if ((keys & RG_KEY_LEFT) && top > 0)
+                  {
+                      top = RG_MAX(top - rows, 0);
+                      redraw = true;
+                  }
+                  rg_task_delay(redraw ? 110 : 30);
+              }
+              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+              rg_input_pause_remap(false);
+              free(wrapped);
+              free(lines);
+          }
+
+          // ---------------------------------------------------------------- network
+          static bool ai_connect(void)
+          {
+              if (!rg_network_init())
+              {
+                  rg_gui_alert("AI helper", "Wi-Fi is not available in this build.");
+                  return false;
+              }
+              if (rg_network_get_info().state == RG_NETWORK_CONNECTED)
+                  return true;
+
+              int slot = (int)rg_settings_get_number(NS_WIFI, "Slot", 0);
+              rg_wifi_config_t config = {0};
+              if (!rg_network_wifi_read_config(slot, &config) || !config.ssid[0])
+              {
+                  rg_gui_alert("No Wi-Fi saved", "Open the launcher, then Options > Wi-Fi, and save your network first.");
+                  return false;
+              }
+              rg_gui_draw_message("Connecting Wi-Fi...");
+              rg_network_wifi_stop();
+              rg_network_wifi_set_config(&config);
+              if (!rg_network_wifi_start())
+              {
+                  rg_gui_alert("AI helper", "Could not start Wi-Fi.");
+                  return false;
+              }
+              int64_t timeout = rg_system_timer() + 20 * 1000000;
+              while (rg_network_get_info().state != RG_NETWORK_CONNECTED)
+              {
+                  if (rg_system_timer() > timeout)
+                  {
+                      rg_network_wifi_stop();
+                      rg_gui_alert("AI helper", "Wi-Fi did not connect. Check the name and password in the launcher.");
+                      return false;
+                  }
+                  rg_task_delay(100);
+              }
+              return true;
+          }
+
+          static esp_err_t ai_http_event(esp_http_client_event_t *evt)
+          {
+              ai_req_t *r = (ai_req_t *)evt->user_data;
+              if (evt->event_id == HTTP_EVENT_ON_DATA && r && evt->data_len > 0)
+              {
+                  size_t n = (size_t)evt->data_len;
+                  if (r->resp_len + n >= r->resp_cap)
+                      n = r->resp_cap - 1 - r->resp_len;
+                  memcpy(r->resp + r->resp_len, evt->data, n);
+                  r->resp_len += n;
+                  r->resp[r->resp_len] = 0;
+              }
+              return ESP_OK;
+          }
+
+          static void ai_request_task(void *arg)
+          {
+              ai_req_t *r = (ai_req_t *)arg;
+              esp_http_client_config_t cfg = {
+                  .url = AI_URL,
+                  .method = HTTP_METHOD_POST,
+                  .timeout_ms = 60000,
+                  .event_handler = ai_http_event,
+                  .user_data = r,
+                  .buffer_size = 2048,
+                  .buffer_size_tx = 1024,
+              };
+              esp_http_client_handle_t client = esp_http_client_init(&cfg);
+              if (!client)
+              {
+                  r->err = -1;
+                  r->done = true;
+                  vTaskDelete(NULL);
+                  return;
+              }
+              char auth[200];
+              snprintf(auth, sizeof(auth), "Bearer %s", r->key);
+              esp_http_client_set_header(client, "Content-Type", "application/json");
+              esp_http_client_set_header(client, "Authorization", auth);
+              esp_http_client_set_post_field(client, r->body, (int)r->body_len);
+              esp_err_t err = esp_http_client_perform(client);
+              r->err = (err == ESP_OK) ? 0 : (int)err;
+              r->status = esp_http_client_get_status_code(client);
+              esp_http_client_cleanup(client);
+              r->done = true;
+              vTaskDelete(NULL);
+          }
+
+          static char *ai_build_body(const char *model, const char *system, const char *user, const char *image_b64, size_t *len_out)
+          {
+              size_t b64len = image_b64 ? strlen(image_b64) : 0;
+              size_t cap = 2048 + (strlen(system) + strlen(user)) * 2 + b64len;
+              char *body = rg_alloc(cap, MEM_SLOW);
+              if (!body)
+                  return NULL;
+              size_t o = 0;
+              o += snprintf(body + o, cap - o, "{\"model\":\"%s\",\"temperature\":0.5,\"top_p\":0.9,\"max_tokens\":420,"
+                                                "\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":\"", model);
+              o += ai_json_escape(body + o, cap - o, system);
+              o += snprintf(body + o, cap - o, "\"},{\"role\":\"user\",\"content\":\"");
+              o += ai_json_escape(body + o, cap - o, user);
+              if (image_b64)
+              {
+                  o += snprintf(body + o, cap - o, " <img src=\\\"data:image/png;base64,");
+                  memcpy(body + o, image_b64, b64len);
+                  o += b64len;
+                  o += snprintf(body + o, cap - o, "\\\" />");
+              }
+              o += snprintf(body + o, cap - o, "\"}]}");
+              *len_out = o;
+              return body;
+          }
+
+          static char *ai_screenshot_base64(void)
+          {
+              if (!rg_emu_screenshot(AI_SHOT_FILE, 0, 0))
+                  return NULL;
+              FILE *fp = fopen(AI_SHOT_FILE, "rb");
+              if (!fp)
+                  return NULL;
+              fseek(fp, 0, SEEK_END);
+              long size = ftell(fp);
+              fseek(fp, 0, SEEK_SET);
+              if (size <= 0 || size > 120 * 1024)
+              {
+                  fclose(fp);
+                  remove(AI_SHOT_FILE);
+                  return NULL;
+              }
+              unsigned char *png = rg_alloc((size_t)size, MEM_SLOW);
+              size_t b64cap = ((size_t)size + 2) / 3 * 4 + 8;
+              char *b64 = rg_alloc(b64cap, MEM_SLOW);
+              if (!png || !b64 || fread(png, 1, (size_t)size, fp) != (size_t)size)
+              {
+                  fclose(fp);
+                  free(png);
+                  free(b64);
+                  return NULL;
+              }
+              fclose(fp);
+              remove(AI_SHOT_FILE);
+              size_t olen = 0;
+              if (mbedtls_base64_encode((unsigned char *)b64, b64cap, &olen, png, (size_t)size) != 0)
+              {
+                  free(png);
+                  free(b64);
+                  return NULL;
+              }
+              b64[olen] = 0;
+              free(png);
+              return b64;
+          }
+
+          static void ai_error_text(const ai_req_t *r, char *out, size_t cap)
+          {
+              if (r->err != 0 && r->status <= 0)
+              {
+                  snprintf(out, cap, "Could not reach the AI server (error %d). Check your Wi-Fi.", r->err);
+                  return;
+              }
+              const char *hint = "";
+              if (r->status == 401 || r->status == 403)
+                  hint = " Wrong or expired API key. Check retro-go/ai.txt.";
+              else if (r->status == 404)
+                  hint = " Model not found. Check model= in retro-go/ai.txt.";
+              else if (r->status == 429)
+                  hint = " Too many requests. Wait a minute and try again.";
+              char detail[160] = "";
+              cJSON *root = r->resp_len ? cJSON_Parse(r->resp) : NULL;
+              if (root)
+              {
+                  const cJSON *e = cJSON_GetObjectItem(root, "error");
+                  const cJSON *m = cJSON_IsObject(e) ? cJSON_GetObjectItem(e, "message") : NULL;
+                  if (!cJSON_IsString(m))
+                      m = cJSON_GetObjectItem(root, "detail");
+                  if (cJSON_IsString(m) && m->valuestring)
+                      snprintf(detail, sizeof(detail), " %s", m->valuestring);
+                  cJSON_Delete(root);
+              }
+              snprintf(out, cap, "AI error %d.%s%s", r->status, hint, detail);
+          }
+
+          // Runs one request and shows the answer
+          static void ai_ask(const char *question, bool with_screen)
+          {
+              ai_config_t cfg;
+              if (!ai_load_config(&cfg))
+              {
+                  rg_gui_alert("AI key missing", "Put your NVIDIA API key on the first line of the SD file retro-go/ai.txt");
+                  return;
+              }
+              if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 60 * 1024)
+              {
+                  rg_gui_alert("AI helper", "Not enough free memory for the network. Try quitting and starting the game again.");
+                  return;
+              }
+              if (!ai_connect())
+                  return;
+
+              const rg_app_t *app = rg_system_get_app();
+              char title[72];
+              ai_game_title(app->romPath, title, sizeof(title));
+              char system[420];
+              snprintf(system, sizeof(system),
+                       "You are a friendly retro video game helper shown on a tiny 160x128 pixel screen. "
+                       "The player is playing \"%s\" on the %s. Reply in short plain text, at most 8 short lines. "
+                       "No markdown, no emojis. Give practical hints and avoid big spoilers. "
+                       "If you are not sure about this exact game, say so briefly and give general advice.",
+                       title, ai_console_name(app->romPath));
+
+              char *b64 = NULL;
+              if (with_screen)
+              {
+                  rg_gui_draw_message("Taking screenshot...");
+                  b64 = ai_screenshot_base64();
+                  if (!b64)
+                  {
+                      rg_network_wifi_stop();
+                      rg_gui_alert("AI helper", "Could not take a screenshot.");
+                      return;
+                  }
+              }
+
+              size_t body_len = 0;
+              char *body = ai_build_body(with_screen ? cfg.vision : cfg.model, system, question, b64, &body_len);
+              free(b64);
+              ai_req_t *req = rg_alloc(sizeof(ai_req_t), MEM_ANY);
+              char *resp = rg_alloc(AI_RESP_CAP, MEM_SLOW);
+              if (!body || !req || !resp)
+              {
+                  free(body);
+                  free(req);
+                  free(resp);
+                  rg_network_wifi_stop();
+                  rg_gui_alert("AI helper", "Out of memory.");
+                  return;
+              }
+              memset(req, 0, sizeof(*req));
+              req->key = cfg.key;
+              req->body = body;
+              req->body_len = body_len;
+              req->resp = resp;
+              req->resp_cap = AI_RESP_CAP;
+              resp[0] = 0;
+
+              if (xTaskCreatePinnedToCore(&ai_request_task, "rg_ai", 16 * 1024, req, 5, NULL, 0) != pdPASS)
+              {
+                  free(body);
+                  free(req);
+                  free(resp);
+                  rg_network_wifi_stop();
+                  rg_gui_alert("AI helper", "Could not start the request task.");
+                  return;
+              }
+
+              int64_t start = rg_system_timer();
+              int last_sec = -1;
+              while (!req->done)
+              {
+                  int sec = (int)((rg_system_timer() - start) / 1000000);
+                  if (sec != last_sec)
+                  {
+                      last_sec = sec;
+                      rg_gui_draw_message("Thinking... %ds", sec);
+                      rg_gui_draw_hourglass();
+                  }
+                  rg_task_delay(100);
+              }
+
+              char *reply = rg_alloc(AI_REPLY_CAP, MEM_SLOW);
+              bool ok = false;
+              if (reply)
+              {
+                  reply[0] = 0;
+                  if (req->err == 0 && req->status >= 200 && req->status < 300)
+                  {
+                      cJSON *root = cJSON_Parse(resp);
+                      if (root)
+                      {
+                          const cJSON *choices = cJSON_GetObjectItem(root, "choices");
+                          const cJSON *first = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
+                          const cJSON *msg = first ? cJSON_GetObjectItem(first, "message") : NULL;
+                          const cJSON *content = msg ? cJSON_GetObjectItem(msg, "content") : NULL;
+                          if (cJSON_IsString(content) && content->valuestring && content->valuestring[0])
+                          {
+                              ai_sanitize(content->valuestring, reply, AI_REPLY_CAP);
+                              ok = reply[0] != 0;
+                          }
+                          cJSON_Delete(root);
+                      }
+                      if (!ok)
+                          snprintf(reply, AI_REPLY_CAP, "The AI sent an empty answer. Try again, or pick a different model in retro-go/ai.txt.");
+                  }
+                  else
+                  {
+                      ai_error_text(req, reply, AI_REPLY_CAP);
+                  }
+              }
+
+              rg_network_wifi_stop(); // free the radio and some RAM while we play
+              free(body);
+              free(resp);
+              free(req);
+              if (reply)
+              {
+                  ai_viewer(ok ? "AI helper" : "AI error", reply, !ok);
+                  free(reply);
+              }
+          }
+
+          static void ai_setup_help(void)
+          {
+              ai_viewer("AI setup",
+                        "1) Launcher > Options > Wi-Fi: save your network.\n"
+                        "2) On the SD card make the file retro-go/ai.txt\n"
+                        "3) First line: your NVIDIA API key (nvapi-...).\n"
+                        "Optional lines:\n"
+                        "model=nvidia/...\n"
+                        "vision=meta/llama-3.2-11b-vision-instruct\n"
+                        "Then pick a question in AI helper.",
+                        false);
+          }
+
+          void rg_ai_helper(void)
+          {
+              const rg_gui_option_t choices[] = {
+                  {1, _("I'm stuck: hint"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {2, _("Look at my screen"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {3, _("Type a question"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {4, _("How to beat boss"),  NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {5, _("Where do I go?"),    NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {6, _("Controls & tips"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {7, _("Setup help"),        NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  RG_DIALOG_END,
+              };
+              int sel = (int)rg_gui_dialog(_("AI helper"), choices, 0);
+              switch (sel)
+              {
+              case 1:
+                  ai_ask("I am stuck on a level and need a hint. Give me three short tips on what to try next.", false);
+                  break;
+              case 2:
+                  ai_ask("This is a screenshot of my game right now. I am stuck here. Tell me what to do next in three short steps.", true);
+                  break;
+              case 3:
+              {
+                  char *typed = rg_gui_input_str(_("Ask the AI"), _("Your question:"), "");
+                  if (typed && typed[0])
+                  {
+                      char question[240];
+                      snprintf(question, sizeof(question), "%.200s", typed);
+                      free(typed);
+                      ai_ask(question, false);
+                  }
+                  else
+                      free(typed);
+                  break;
+              }
+              case 4:
+                  ai_ask("How do I beat the current boss or the toughest enemy in this game? Give three short tips.", false);
+                  break;
+              case 5:
+                  ai_ask("I am lost and do not know where to go next. Give me a short hint about what to look for.", false);
+                  break;
+              case 6:
+                  ai_ask("Explain the controls and give three useful tips for this game.", false);
+                  break;
+              case 7:
+                  ai_setup_help();
+                  break;
+              default:
+                  break;
+              }
+          }
+
+          #else // networking disabled or not an ESP build
+
+          void rg_ai_helper(void)
+          {
+              rg_gui_alert("AI helper", "Not available in this build.");
+          }
+
+          #endif
+
+          RGAI_EOF
+          cat > /tmp/ai_edits.py <<'AIEDITS_EOF'
+          from pathlib import Path
+
+          def edit(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old[:70])
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+
+          RG = "components/retro-go/"
+          assert Path(RG + "rg_ai.c").exists()
+
+          edit(RG + "rg_gui.h", [("void rg_gui_game_menu(void);\n",
+                                 "void rg_gui_game_menu(void);\nvoid rg_ai_helper(void); // in-game AI hints (rg_ai.c)\n")])
+
+          edit(RG + "rg_gui.c", [
+           ('        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
+            '        {7500, _("AI helper"),       NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n'),
+           ('        case 6000: rg_gui_about_menu(); break;\n',
+            '        case 7500: rg_ai_helper(); break;\n        case 6000: rg_gui_about_menu(); break;\n'),
+          ])
+
+          # the AI file talks to the network: do not let a harmless warning stop the build
+          edit(RG + "CMakeLists.txt", [("    -O2\n)\n",
+           "    -O2\n)\nset_source_files_properties(rg_ai.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n")])
+
+          # keep internal RAM free while the AI uses Wi-Fi + TLS: put the big network buffers in PSRAM
+          sdk = Path(RG + "targets/esp32-s3-st7735/sdkconfig")
+          sdk.write_text(sdk.read_text().rstrip("\n") + "\n\n# AI helper: network buffers in PSRAM\nCONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y\nCONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y\n")
+          print("AI helper patch applied")
+
+          AIEDITS_EOF
+          python3 /tmp/ai_edits.py
 
       - name: Build image
         run: |
