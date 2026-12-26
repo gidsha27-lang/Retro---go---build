@@ -1,213 +1,1760 @@
-name: build-44vba
+name: build-retro-go
 on:
   workflow_dispatch:
+    inputs:
+      with_ai:
+        description: "Add the in-game AI helper (untick this if the build fails)"
+        type: boolean
+        default: true
+      with_cheats:
+        description: "Add the in-game Cheats menu (untick this if the build fails)"
+        type: boolean
+        default: true
 
 jobs:
   build:
     runs-on: ubuntu-latest
     container: espressif/idf:release-v4.4
     steps:
-      - name: Get 44VBA source
+      - name: Get Retro-Go source (pinned version)
         run: |
           git config --global --add safe.directory '*'
-          rm -rf 44vba
-          git clone --depth 1 --branch main https://github.com 44vba
-          echo "=== port-esp32s3 layout ==="
-          find 44vba/port-esp32s3 -maxdepth 3 -not -path '*/.*' | sort
+          rm -rf retro-go
+          git init retro-go
+          cd retro-go
+          git remote add origin https://github.com/ducalex/retro-go.git
+          git fetch --depth 1 origin 4ced120669750ca7228fd0414211430c1d923166
+          git checkout FETCH_HEAD
 
-      - name: Write shared SPI2_HOST ST7735 + SD + 8-button board header
+      - name: Add ESP32-S3 + ST7735 target
         run: |
-          TARGET_DIR="44vba/port-esp32s3/main"
-          if [ ! -d "$TARGET_DIR" ]; then
-            TARGET_DIR="44vba/port-esp32s3"
-          fi
-          cat > "$TARGET_DIR/st7735_board.h" <<'HEADER_EOF'
-          #pragma once
-          #include <stdint.h>
-          #include "driver/gpio.h"
-          #include "driver/spi_master.h"
-          #include "esp_rom_sys.h"
-
-          #define BOARD_SPI_HOST      SPI2_HOST
-          #define BOARD_PIN_MOSI      GPIO_NUM_1
-          #define BOARD_PIN_CLK       GPIO_NUM_42
-          #define BOARD_LCD_CS        GPIO_NUM_40
-          #define BOARD_LCD_DC        GPIO_NUM_38
-          #define BOARD_LCD_RST       GPIO_NUM_NC
-          #define BOARD_LCD_MISO      GPIO_NUM_NC
-          #define BOARD_LCD_HZ        (26 * 1000 * 1000)
-          #define BOARD_LCD_WIDTH     160
-          #define BOARD_LCD_HEIGHT    128
-
-          #define BOARD_SD_CS         GPIO_NUM_47
-          #define BOARD_SD_MISO       GPIO_NUM_21
-
-          #define BOARD_BTN_UP        GPIO_NUM_4
-          #define BOARD_BTN_DOWN      GPIO_NUM_6
-          #define BOARD_BTN_LEFT      GPIO_NUM_15
-          #define BOARD_BTN_RIGHT     GPIO_NUM_17
-          #define BOARD_BTN_A         GPIO_NUM_8
-          #define BOARD_BTN_B         GPIO_NUM_9
-          #define BOARD_BTN_START     GPIO_NUM_11
-          #define BOARD_BTN_SELECT    GPIO_NUM_13
-
-          static inline void board_init_shared_bus(void)
-          {
-              spi_bus_config_t buscfg = {
-                  .mosi_io_num = BOARD_PIN_MOSI,
-                  .miso_io_num = BOARD_SD_MISO,
-                  .sclk_io_num = BOARD_PIN_CLK,
-                  .quadwp_io_num = -1,
-                  .quadhd_io_num = -1,
-                  .max_transfer_sz = BOARD_LCD_WIDTH * BOARD_LCD_HEIGHT * 2 + 8,
-              };
-              ESP_ERROR_CHECK(spi_bus_initialize(BOARD_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
-          }
-
-          static inline void board_init_buttons(void)
-          {
-              const uint64_t mask =
-                  (1ULL << BOARD_BTN_UP) | (1ULL << BOARD_BTN_DOWN) |
-                  (1ULL << BOARD_BTN_LEFT) | (1ULL << BOARD_BTN_RIGHT) |
-                  (1ULL << BOARD_BTN_A) | (1ULL << BOARD_BTN_B) |
-                  (1ULL << BOARD_BTN_START) | (1ULL << BOARD_BTN_SELECT);
-              gpio_config_t io = {
-                  .pin_bit_mask = mask,
-                  .mode = GPIO_MODE_INPUT,
-                  .pull_up_en = GPIO_PULLUP_ENABLE,
-                  .pull_down_en = GPIO_PULLDOWN_DISABLE,
-                  .intr_type = GPIO_INTR_DISABLE,
-              };
-              ESP_ERROR_CHECK(gpio_config(&io));
-          }
-
-          static inline void st7735_send(spi_device_handle_t spi, int dc, const void *data, size_t len)
-          {
-              if (len == 0)
-                  return;
-              gpio_set_level(BOARD_LCD_DC, dc);
-              spi_transaction_t t = {
-                  .length = len * 8,
-                  .tx_buffer = data,
-              };
-              ESP_ERROR_CHECK(spi_device_polling_transmit(spi, &t));
-          }
-
-          static inline void st7735_cmd(spi_device_handle_t spi, uint8_t cmd, const uint8_t *args, size_t nargs)
-          {
-              st7735_send(spi, 0, &cmd, 1);
-              if (nargs)
-                  st7735_send(spi, 1, args, nargs);
-          }
-
-          static inline spi_device_handle_t board_init_st7735(void)
-          {
-              gpio_set_direction(BOARD_LCD_DC, GPIO_MODE_OUTPUT);
-              spi_device_interface_config_t devcfg = {
-                  .clock_speed_hz = BOARD_LCD_HZ,
-                  .mode = 0,
-                  .spics_io_num = BOARD_LCD_CS,
-                  .queue_size = 4,
-              };
-              spi_device_handle_t spi = NULL;
-              ESP_ERROR_CHECK(spi_bus_add_device(BOARD_SPI_HOST, &devcfg, &spi));
-
-              // Software reset (RST is tied to 3V3) + sleep out (120 ms delays match Retro-Go config)
-              st7735_cmd(spi, 0x01, NULL, 0);
-              esp_rom_delay_us(120 * 1000);
-              st7735_cmd(spi, 0x11, NULL, 0);
-              esp_rom_delay_us(120 * 1000);
-
-              const uint8_t b1[] = {0x01, 0x2C, 0x2D};
-              const uint8_t b2[] = {0x01, 0x2C, 0x2D};
-              const uint8_t b3[] = {0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D};
-              const uint8_t b4[] = {0x07};
-              const uint8_t c0[] = {0xA2, 0x02, 0x84};
-              const uint8_t c1[] = {0xC5};
-              const uint8_t c2[] = {0x0A, 0x00};
-              const uint8_t c3[] = {0x8A, 0x2A};
-              const uint8_t c4[] = {0x8A, 0xEE};
-              const uint8_t c5[] = {0x0E};
-              const uint8_t madctl[] = {(3 << 5)};
-              const uint8_t colmod[] = {0x05};
-
-              st7735_cmd(spi, 0xB1, b1, sizeof(b1));
-              st7735_cmd(spi, 0xB2, b2, sizeof(b2));
-              st7735_cmd(spi, 0xB3, b3, sizeof(b3));
-              st7735_cmd(spi, 0xB4, b4, sizeof(b4));
-              st7735_cmd(spi, 0xC0, c0, sizeof(c0));
-              st7735_cmd(spi, 0xC1, c1, sizeof(c1));
-              st7735_cmd(spi, 0xC2, c2, sizeof(c2));
-              st7735_cmd(spi, 0xC3, c3, sizeof(c3));
-              st7735_cmd(spi, 0xC4, c4, sizeof(c4));
-              st7735_cmd(spi, 0xC5, c5, sizeof(c5));
-              st7735_cmd(spi, 0x20, NULL, 0);
-              st7735_cmd(spi, 0x36, madctl, sizeof(madctl));
-              st7735_cmd(spi, 0x3A, colmod, sizeof(colmod));
-              st7735_cmd(spi, 0x13, NULL, 0);
-              st7735_cmd(spi, 0x29, NULL, 0);
-              return spi;
-          }
-
-          static inline void scale_and_blit_gba_to_st7735(spi_device_handle_t spi, const uint16_t *src, uint16_t *dst)
-          {
-              for (int y = 0; y < 128; ++y)
-              {
-                  const int sy = (y * 5) >> 2;
-                  const uint16_t *row = src + sy * 240;
-                  uint16_t *out = dst + y * 160;
-                  for (int x = 0; x < 160; ++x)
-                  {
-                      const int sx = (x * 3) >> 1;
-                      out[x] = __builtin_bswap16(row[sx]);
-                  }
-              }
-              const uint8_t caset[] = {0x00, 0x00, 0x00, 159};
-              const uint8_t raset[] = {0x00, 0x00, 0x00, 127};
-              st7735_cmd(spi, 0x2A, caset, sizeof(caset));
-              st7735_cmd(spi, 0x2B, raset, sizeof(raset));
-              st7735_cmd(spi, 0x2C, (const uint8_t *)dst, 160 * 128 * 2);
-          }
-          HEADER_EOF
-
-      - name: Locate app entry file and force-include board header
-        run: |
+          cd retro-go
+          mkdir -p components/retro-go/targets/esp32-s3-st7735/docs
+          cp components/retro-go/targets/esp32-s3-devkit/sdkconfig components/retro-go/targets/esp32-s3-st7735/sdkconfig
+          cp components/retro-go/targets/esp32-s3-devkit/env.py components/retro-go/targets/esp32-s3-st7735/env.py
           python3 - <<'PY'
           from pathlib import Path
 
-          root = Path("44vba/port-esp32s3")
-          c_files = sorted(
-              p for p in root.rglob("*")
-              if p.suffix in {".c", ".cpp", ".cc"} and "build" not in p.parts
+          cfg = Path("components/retro-go/config.h")
+          txt = cfg.read_text()
+          old = '#include "targets/esp32-s3-devkit/config.h"\n'
+          add = (
+              old
+              + '#elif defined(RG_TARGET_ESP32_S3_ST7735)\n'
+              + '#include "targets/esp32-s3-st7735/config.h"\n'
           )
-          for p in c_files:
-              txt = p.read_text(errors="ignore")
-              if "app_main" in txt:
-                  print(f"Found app_main in: {p}")
-                  if '#include "st7735_board.h"' not in txt:
-                      p.write_text('#include "st7735_board.h"\n' + txt)
+          assert old in txt
+          cfg.write_text(txt.replace(old, add, 1))
+
+          drv = Path("components/retro-go/drivers/display/ili9341.h")
+          dtxt = drv.read_text()
+          win = '    ILI9341_CMD(0x2A, left >> 8, left & 0xff, right >> 8, right & 0xff); // Horiz\n'
+          win_new = (
+              '#ifdef RG_SCREEN_OFFSET_X\n'
+              '    left += RG_SCREEN_OFFSET_X, right += RG_SCREEN_OFFSET_X;\n'
+              '#endif\n'
+              '#ifdef RG_SCREEN_OFFSET_Y\n'
+              '    top += RG_SCREEN_OFFSET_Y, bottom += RG_SCREEN_OFFSET_Y;\n'
+              '#endif\n'
+              + win
+          )
+          assert win in dtxt
+          dtxt = dtxt.replace(win, win_new, 1)
+          rst = '    rg_usleep(5 * 1000);     // Wait 5ms after reset\n'
+          rst_new = (
+              '#ifdef RG_SCREEN_RESET_DELAY_MS\n'
+              '    rg_usleep(RG_SCREEN_RESET_DELAY_MS * 1000);\n'
+              '#else\n'
+              + rst
+              + '#endif\n'
+          )
+          assert rst in dtxt
+          dtxt = dtxt.replace(rst, rst_new, 1)
+          slp = '    rg_usleep(10 * 1000); // Wait 10ms after sleep out\n'
+          slp_new = (
+              '#ifdef RG_SCREEN_SLEEPOUT_DELAY_MS\n'
+              '    rg_usleep(RG_SCREEN_SLEEPOUT_DELAY_MS * 1000);\n'
+              '#else\n'
+              + slp
+              + '#endif\n'
+          )
+          assert slp in dtxt
+          drv.write_text(dtxt.replace(slp, slp_new, 1))
           PY
+          cat > components/retro-go/targets/esp32-s3-st7735/config.h <<'HEADER_EOF'
+          // Target definition: ESP32-S3 N16R8 (16MB flash, 8MB octal PSRAM) + 1.8" ST7735 (128x160) + shared microSD + 8 buttons, no sound
+          #define RG_TARGET_NAME             "ESP32-S3-ST7735"
 
-      - name: Configure Octal PSRAM (N16R8) and build
+          // NOTE (N16R8): GPIO26-37 are used internally by flash/octal PSRAM, GPIO19/20 = USB, GPIO43/44 = UART0.
+          // Do not use any of those. GPIO0/3/45/46 are strapping pins and are not used.
+
+          // Storage (built-in microSD sharing SPI2_HOST with the ST7735 TFT)
+          #define RG_STORAGE_ROOT             "/sd"
+          #define RG_STORAGE_SDSPI_HOST       SPI2_HOST
+          #define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
+
+          // Audio: none (no speaker/buzzer). Retro-Go falls back to its silent "dummy" sink, which still paces the games at the right speed.
+          #define RG_AUDIO_USE_BUZZER_PIN     0
+          #define RG_AUDIO_USE_INT_DAC        0
+          #define RG_AUDIO_USE_EXT_DAC        0
+
+          // Video: ST7735 uses the ILI9341-style driver (same 0x2A/0x2B/0x2C window commands, RGB565)
+          #define RG_SCREEN_DRIVER            0
+          #define RG_SCREEN_HOST              SPI2_HOST
+          #define RG_SCREEN_SPEED             SPI_MASTER_FREQ_26M // ST7735 is happiest at 20-27 MHz. Try 40M if your module copes.
+          #define RG_SCREEN_BACKLIGHT         0                   // BL pin of the module goes straight to 3V3
+          #define RG_SCREEN_WIDTH             160                 // landscape
+          #define RG_SCREEN_HEIGHT            128
+          #define RG_SCREEN_ROTATE            0
+          #define RG_SCREEN_VISIBLE_AREA      {0, 0, 0, 0}
+          #define RG_SCREEN_SAFE_AREA         {0, 0, 0, 0}
+
+          // Landscape MADCTL = (RG_SCREEN_ROTATION << 5) | (RG_SCREEN_RGB_BGR ? 0x08 : 0)
+          // If the picture is mirrored/upside down try ROTATION 3, 5, 6 or 0..7. If red and blue are swapped set RGB_BGR to 1.
+          #define RG_SCREEN_ROTATION          3
+          #define RG_SCREEN_RGB_BGR           0
+          // Pixel offset inside the controller RAM. Black tab = 0,0. Green tab usually needs X=1, Y=2 (landscape).
+          #define RG_SCREEN_OFFSET_X          0
+          #define RG_SCREEN_OFFSET_Y          0
+          // ST7735 needs ~120 ms after reset and after sleep-out
+          #define RG_SCREEN_RESET_DELAY_MS    120
+          #define RG_SCREEN_SLEEPOUT_DELAY_MS 120
+          // Small screen: use the smallest GUI font
+          #define RG_FONT_DEFAULT             RG_FONT_BASIC_8
+
+          #define RG_SCREEN_INIT()                                                                                         \
+              ILI9341_CMD(0xB1, 0x01, 0x2C, 0x2D);                           /* Frame rate, normal mode */                \
+              ILI9341_CMD(0xB2, 0x01, 0x2C, 0x2D);                           /* Frame rate, idle mode */                  \
+              ILI9341_CMD(0xB3, 0x01, 0x2C, 0x2D, 0x01, 0x2C, 0x2D);         /* Frame rate, partial mode */               \
+              ILI9341_CMD(0xB4, 0x07);                                       /* Inversion control */                      \
+              ILI9341_CMD(0xC0, 0xA2, 0x02, 0x84);                           /* Power control 1 */                        \
+              ILI9341_CMD(0xC1, 0xC5);                                       /* Power control 2 */                        \
+              ILI9341_CMD(0xC2, 0x0A, 0x00);                                 /* Power control 3 */                        \
+              ILI9341_CMD(0xC3, 0x8A, 0x2A);                                 /* Power control 4 */                        \
+              ILI9341_CMD(0xC4, 0x8A, 0xEE);                                 /* Power control 5 */                        \
+              ILI9341_CMD(0xC5, 0x0E);                                       /* VCOM */                                   \
+              ILI9341_CMD(0x20);                                             /* Inversion off (use 0x21 if colors look negative) */ \
+              ILI9341_CMD(0x3A, 0x05);                                       /* 16-bit RGB565 */                          \
+              ILI9341_CMD(0xE0, 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2d, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10); \
+              ILI9341_CMD(0xE1, 0x03, 0x1d, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10); \
+              ILI9341_CMD(0x13);                                             /* Normal display mode on */
+
+          // Input: 8 buttons wired to GND (internal pull-ups)
+          // Refer to rg_input.h to see all available RG_KEY_* and RG_GAMEPAD_*_MAP types
+          #define RG_GAMEPAD_GPIO_MAP {\
+              {RG_KEY_UP,     .num = GPIO_NUM_4,  .pullup = 1, .level = 0},\
+              {RG_KEY_DOWN,   .num = GPIO_NUM_6,  .pullup = 1, .level = 0},\
+              {RG_KEY_LEFT,   .num = GPIO_NUM_15, .pullup = 1, .level = 0},\
+              {RG_KEY_RIGHT,  .num = GPIO_NUM_17, .pullup = 1, .level = 0},\
+              {RG_KEY_A,      .num = GPIO_NUM_8,  .pullup = 1, .level = 0},\
+              {RG_KEY_B,      .num = GPIO_NUM_9,  .pullup = 1, .level = 0},\
+              {RG_KEY_START,  .num = GPIO_NUM_11, .pullup = 1, .level = 0},\
+              {RG_KEY_SELECT, .num = GPIO_NUM_13, .pullup = 1, .level = 0},\
+          }
+          // Only 8 buttons, so MENU and OPTION are combos
+          #define RG_GAMEPAD_VIRT_MAP {\
+              {RG_KEY_MENU,   .src = RG_KEY_SELECT | RG_KEY_START},\
+              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_A},\
+          }
+
+          // Battery: none
+          // Status LED: none
+
+          // SPI Display (ST7735)
+          #define RG_GPIO_LCD_MISO            GPIO_NUM_NC
+          #define RG_GPIO_LCD_MOSI            GPIO_NUM_1    // SDA
+          #define RG_GPIO_LCD_CLK             GPIO_NUM_42   // SCL
+          #define RG_GPIO_LCD_CS              GPIO_NUM_40
+          #define RG_GPIO_LCD_DC              GPIO_NUM_38   // A0 / DC
+          // TFT RESET pin is wired to 3V3 (the driver resets the panel with the 0x01 software reset command)
+          // #define RG_GPIO_LCD_RST          GPIO_NUM_NC
+          // #define RG_GPIO_LCD_BCKL         GPIO_NUM_NC
+
+          // SPI SD card (shared SPI2_HOST bus)
+          #define RG_GPIO_SDSPI_MISO          GPIO_NUM_21
+          #define RG_GPIO_SDSPI_MOSI          GPIO_NUM_1    // Shared SDA / MOSI
+          #define RG_GPIO_SDSPI_CLK           GPIO_NUM_42   // Shared SCL / SCLK
+          #define RG_GPIO_SDSPI_CS            GPIO_NUM_47
+          HEADER_EOF
+
+      - name: Sharper Game Boy text (1:1 crop instead of blurry scaling)
         run: |
-          cd 44vba/port-esp32s3
-          . /opt/esp/idf/export.sh
-          cat >> sdkconfig.defaults <<'SDK_EOF'
-          CONFIG_IDF_TARGET="esp32s3"
-          CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
-          CONFIG_SPIRAM=y
-          CONFIG_SPIRAM_MODE_OCT=y
-          CONFIG_SPIRAM_SPEED_80M=y
-          SDK_EOF
-          idf.py set-target esp32s3
-          idf.py build
-          ls -la build/*.bin
+          cd retro-go
+          cat > /tmp/crop_patch.py <<'CROP_EOF'
+          from pathlib import Path
 
-      - name: Upload firmware binaries
-        uses: actions/upload-artifact@v7
+          p = Path("components/retro-go/rg_display.c")
+          s = p.read_text()
+
+          old = """    // Everything works better when we use even dimensions!
+              new_width &= ~1;
+              new_height &= ~1;
+
+              display.viewport.left = (screen_width - new_width) / 2;
+              display.viewport.top = (screen_height - new_height) / 2;
+              display.viewport.width = new_width;
+              display.viewport.height = new_height;
+
+              display.viewport.step_x = (float)src_width / display.viewport.width;
+              display.viewport.step_y = (float)src_height / display.viewport.height;
+
+              display.viewport.filter_x = (config.filter == RG_DISPLAY_FILTER_HORIZ || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (display.viewport.width % src_width) != 0);
+              display.viewport.filter_y = (config.filter == RG_DISPLAY_FILTER_VERT || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (display.viewport.height % src_height) != 0);
+
+              memset(screen_line_checksum, 0, sizeof(screen_line_checksum));
+
+              for (int x = 0; x < screen_width; ++x)
+                  map_viewport_to_source_x[x] = FLOAT_TO_INT(x * display.viewport.step_x);
+              for (int y = 0; y < screen_height; ++y)
+                  map_viewport_to_source_y[y] = FLOAT_TO_INT(y * display.viewport.step_y);
+          """
+          new = """    // Everything works better when we use even dimensions!
+              new_width &= ~1;
+              new_height &= ~1;
+
+              const int full_width = new_width;
+              const int full_height = new_height;
+              int crop_x = 0, crop_y = 0;
+              if (new_width > screen_width)
+              {
+                  crop_x = (new_width - screen_width) / 2;
+                  new_width = screen_width;
+              }
+              if (new_height > screen_height)
+              {
+                  crop_y = (new_height - screen_height) / 2;
+                  new_height = screen_height;
+              }
+
+              display.viewport.left = (screen_width - new_width) / 2;
+              display.viewport.top = (screen_height - new_height) / 2;
+              display.viewport.width = new_width;
+              display.viewport.height = new_height;
+
+              display.viewport.step_x = (float)src_width / full_width;
+              display.viewport.step_y = (float)src_height / full_height;
+
+              display.viewport.filter_x = (config.filter == RG_DISPLAY_FILTER_HORIZ || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (full_width % src_width) != 0);
+              display.viewport.filter_y = (config.filter == RG_DISPLAY_FILTER_VERT || config.filter == RG_DISPLAY_FILTER_BOTH) &&
+                                          (config.scaling && (full_height % src_height) != 0);
+
+              memset(screen_line_checksum, 0, sizeof(screen_line_checksum));
+
+              for (int x = 0; x < screen_width; ++x)
+                  map_viewport_to_source_x[x] = RG_MIN(FLOAT_TO_INT((x + crop_x) * display.viewport.step_x), src_width - 1);
+              for (int y = 0; y < screen_height; ++y)
+                  map_viewport_to_source_y[y] = RG_MIN(FLOAT_TO_INT((y + crop_y) * display.viewport.step_y), src_height - 1);
+          """
+          assert old in s
+          s = s.replace(old, new, 1)
+
+          old = "void rg_display_init(void)\n{"
+          new = """static int default_scaling(void)
+          {
+              const char *ns = rg_system_get_app()->configNs;
+              if (ns && (strcmp(ns, "gb") == 0 || strcmp(ns, "gbc") == 0))
+                  return RG_DISPLAY_SCALING_OFF;
+              return RG_DISPLAY_SCALING_FIT;
+          }
+
+          void rg_display_init(void)
+          {"""
+          assert old in s
+          s = s.replace(old, new, 1)
+          old = ".scaling = rg_settings_get_number(NS_APP, SETTING_SCALING, RG_DISPLAY_SCALING_FIT),"
+          assert old in s
+          s = s.replace(old, ".scaling = rg_settings_get_number(NS_APP, SETTING_SCALING, default_scaling()),", 1)
+          p.write_text(s)
+          print("crop patch applied")
+
+          CROP_EOF
+          python3 /tmp/crop_patch.py
+
+      - name: Per-game button remapping menu
+        run: |
+          cd retro-go
+          cat > /tmp/remap_patch.py <<'REMAP_EOF'
+          from pathlib import Path
+
+          p = Path("components/retro-go/rg_input.h")
+          s = p.read_text()
+          old = "bool rg_input_key_is_present(rg_key_t mask);\n"
+          assert old in s
+          new = old + """
+          #define RG_REMAP_COUNT 8
+          void rg_input_set_remap(int src, int dst);
+          int rg_input_get_remap(int src);
+          const char *rg_input_get_remap_name(int index);
+          void rg_input_reset_remap(void);
+          void rg_input_pause_remap(bool pause);
+          void rg_input_load_remap(void);
+          """
+          p.write_text(s.replace(old, new, 1))
+
+          p = Path("components/retro-go/rg_input.c")
+          s = p.read_text()
+          old = "static void input_task(void *arg)\n{"
+          assert old in s
+          new = """#define SETTING_BUTTON_MAP "ButtonMap"
+          static const rg_key_t remap_keys[RG_REMAP_COUNT] = {
+              RG_KEY_UP, RG_KEY_DOWN, RG_KEY_LEFT, RG_KEY_RIGHT, RG_KEY_A, RG_KEY_B, RG_KEY_START, RG_KEY_SELECT,
+          };
+          static const char *const remap_names[RG_REMAP_COUNT] = {
+              "Up", "Down", "Left", "Right", "A", "B", "Start", "Select",
+          };
+          static volatile uint8_t remap_dst[RG_REMAP_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7};
+          static volatile bool remap_active = false;
+          static volatile int remap_paused = 0;
+
+          static void remap_update_active(void)
+          {
+              bool active = false;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  active |= (remap_dst[i] != i);
+              remap_active = active;
+          }
+
+          void rg_input_set_remap(int src, int dst)
+          {
+              if (src < 0 || src >= RG_REMAP_COUNT || dst < 0 || dst >= RG_REMAP_COUNT)
+                  return;
+              remap_dst[src] = dst;
+              remap_update_active();
+          }
+
+          int rg_input_get_remap(int src)
+          {
+              return (src >= 0 && src < RG_REMAP_COUNT) ? remap_dst[src] : 0;
+          }
+
+          const char *rg_input_get_remap_name(int index)
+          {
+              return (index >= 0 && index < RG_REMAP_COUNT) ? remap_names[index] : "?";
+          }
+
+          void rg_input_reset_remap(void)
+          {
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  remap_dst[i] = i;
+              remap_update_active();
+          }
+
+          void rg_input_pause_remap(bool pause)
+          {
+              if (pause)
+                  remap_paused++;
+              else if (remap_paused > 0)
+                  remap_paused--;
+          }
+
+          void rg_input_load_remap(void)
+          {
+              rg_input_reset_remap();
+              const rg_app_t *app = rg_system_get_app();
+              if (app->isLauncher || !app->romPath || !app->romPath[0])
+                  return;
+              if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))
+                  return;
+              uint32_t packed = (uint32_t)rg_settings_get_number(NS_FILE, SETTING_BUTTON_MAP, 0);
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  remap_dst[i] = (packed >> (3 * i)) & 7;
+              remap_update_active();
+          }
+
+          static uint32_t apply_remap(uint32_t state)
+          {
+              if (!remap_active || remap_paused > 0)
+                  return state;
+              uint32_t mask = 0;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  mask |= remap_keys[i];
+              uint32_t out = state & ~mask;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+              {
+                  if (state & remap_keys[i])
+                      out |= remap_keys[remap_dst[i]];
+              }
+              return out;
+          }
+
+          static void input_task(void *arg)
+          {"""
+          s = s.replace(old, new, 1)
+          old = "            gamepad_state = local_gamepad_state;\n"
+          assert old in s
+          s = s.replace(old, "            gamepad_state = apply_remap(local_gamepad_state);\n", 1)
+          p.write_text(s)
+
+          p = Path("components/retro-go/rg_system.c")
+          s = p.read_text()
+          old = '    app.romPath = app.bootArgs ?: ""; // For whatever reason some of our code isn\'t NULL-aware, sigh..\n'
+          assert old in s
+          s = s.replace(old, old + "    rg_input_load_remap();\n", 1)
+          p.write_text(s)
+
+          p = Path("components/retro-go/rg_gui.c")
+          s = p.read_text()
+          old = "intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, int selected_index)\n{"
+          assert old in s
+          new = """static intptr_t rg_gui_dialog_impl(const char *title, const rg_gui_option_t *options_const, int selected_index);
+
+          intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, int selected_index)
+          {
+              rg_input_pause_remap(true);
+              intptr_t result = rg_gui_dialog_impl(title, options_const, selected_index);
+              rg_input_pause_remap(false);
+              return result;
+          }
+
+          static intptr_t rg_gui_dialog_impl(const char *title, const rg_gui_option_t *options_const, int selected_index)
+          {"""
+          s = s.replace(old, new, 1)
+
+          old = "static rg_gui_event_t show_clock_cb(rg_gui_option_t *option, rg_gui_event_t event)\n{"
+          assert old in s
+          new = """static void button_remap_save(void)
+          {
+              uint32_t packed = 0;
+              for (int i = 0; i < RG_REMAP_COUNT; ++i)
+                  packed |= ((uint32_t)rg_input_get_remap(i) & 7) << (3 * i);
+              rg_settings_set_number(NS_FILE, "ButtonMap", packed);
+          }
+
+          static rg_gui_event_t button_remap_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              int src = (int)option->arg;
+              int dst = rg_input_get_remap(src);
+              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+              {
+                  dst = (dst + (event == RG_DIALOG_NEXT ? 1 : RG_REMAP_COUNT - 1)) % RG_REMAP_COUNT;
+                  rg_input_set_remap(src, dst);
+                  button_remap_save();
+              }
+              strcpy(option->value, rg_input_get_remap_name(dst));
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t button_remap_reset_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  rg_input_reset_remap();
+                  rg_settings_delete(NS_FILE, "ButtonMap");
+                  return RG_DIALOG_REDRAW;
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t button_remap_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  const rg_gui_option_t options[] = {
+                      {0, _("UP ->"),     "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {1, _("DOWN ->"),   "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {2, _("LEFT ->"),   "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {3, _("RIGHT ->"),  "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {4, _("A ->"),      "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {5, _("B ->"),      "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {6, _("START ->"),  "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      {7, _("SELECT ->"), "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
+                      RG_DIALOG_SEPARATOR,
+                      {0, _("Reset to default"),      NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_reset_cb},
+                      RG_DIALOG_END,
+                  };
+                  rg_gui_dialog(_("Buttons (this game)"), options, 0);
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          """ + old
+          s = s.replace(old, new, 1)
+
+          old = """        {0, _(\"Speed\"),         \"-\", RG_DIALOG_FLAG_NORMAL, &speedup_update_cb},\n"""
+          assert old in s
+          s = s.replace(old, old + """        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n""", 1)
+          p.write_text(s)
+          print("remap patch applied")
+
+          REMAP_EOF
+          python3 /tmp/remap_patch.py
+
+      - name: Extra features (screen fixes menu, turbo A/B, button test)
+        run: |
+          cd retro-go
+          cat > /tmp/features_patch.py <<'FEATURES_EOF'
+          from pathlib import Path
+
+          def edit(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old[:60])
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+
+          RG = "components/retro-go/"
+
+          cfg = Path(RG + "targets/esp32-s3-st7735/config.h")
+          cfg.write_text(cfg.read_text().rstrip("\n") + "\n\n// Runtime screen fixes menu (flip 180, RGB/BGR, invert, gamma)\n#define RG_SCREEN_PANEL_TWEAKS\n")
+
+          edit(RG + "drivers/display/ili9341.h", [(
+          "static void lcd_deinit(void)\n{",
+          """#ifdef RG_SCREEN_PANEL_TWEAKS
+          static void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma)
+          {
+              const int rotation = RG_SCREEN_ROTATION ^ (flip ? 6 : 0);
+              const int bgr_bit = (RG_SCREEN_RGB_BGR ? 1 : 0) ^ (bgr ? 1 : 0);
+              ILI9341_CMD(0x36, (bgr_bit ? 0x08 : 0x00) | (rotation << 5));
+              ILI9341_CMD(invert ? 0x21 : 0x20);
+              if (alt_gamma)
+              {
+                  ILI9341_CMD(0xE0, 0x04, 0x22, 0x07, 0x0A, 0x2E, 0x30, 0x25, 0x2A, 0x28, 0x26, 0x2E, 0x3A, 0x00, 0x01, 0x03, 0x13);
+                  ILI9341_CMD(0xE1, 0x04, 0x16, 0x06, 0x0D, 0x2D, 0x26, 0x23, 0x27, 0x27, 0x25, 0x2D, 0x3B, 0x00, 0x01, 0x04, 0x13);
+              }
+              else
+              {
+                  ILI9341_CMD(0xE0, 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2d, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10);
+                  ILI9341_CMD(0xE1, 0x03, 0x1d, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10);
+              }
+          }
+          #endif
+
+          static void lcd_deinit(void)
+          {""")])
+
+          edit(RG + "rg_display.c", [
+          ("static void lcd_set_rotation(int rotation);\n",
+           "static void lcd_set_rotation(int rotation);\n#ifdef RG_SCREEN_PANEL_TWEAKS\nstatic void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma);\n#endif\n"),
+          ("static int default_scaling(void)\n{",
+          """#ifdef RG_SCREEN_PANEL_TWEAKS
+          static int panel_opts[4];
+          static const char *const panel_keys[4] = {"PanelFlip", "PanelBGR", "PanelInvert", "PanelGamma"};
+
+          static void panel_apply(void)
+          {
+              lcd_apply_panel(panel_opts[0], panel_opts[1], panel_opts[2], panel_opts[3]);
+          }
+
+          static void panel_load(void)
+          {
+              for (int i = 0; i < 4; ++i)
+                  panel_opts[i] = rg_settings_get_number(NS_GLOBAL, panel_keys[i], 0) ? 1 : 0;
+              panel_apply();
+          }
+
+          int rg_display_get_panel(int option)
+          {
+              return (option >= 0 && option < 4) ? panel_opts[option] : 0;
+          }
+
+          void rg_display_set_panel(int option, int value)
+          {
+              if (option < 0 || option >= 4)
+                  return;
+              panel_opts[option] = value ? 1 : 0;
+              rg_settings_set_number(NS_GLOBAL, panel_keys[option], panel_opts[option]);
+              panel_apply();
+          }
+          #else
+          static void panel_load(void) {}
+          int rg_display_get_panel(int option) { return 0; }
+          void rg_display_set_panel(int option, int value) {}
+          #endif
+
+          static int default_scaling(void)
+          {"""),
+          ("    lcd_init();\n    rg_display_clear(C_BLACK);\n",
+           "    lcd_init();\n    panel_load();\n    rg_display_clear(C_BLACK);\n"),
+          ])
+          edit(RG + "rg_display.h", [(
+          "void rg_display_set_custom_zoom(double factor);\n",
+          "void rg_display_set_custom_zoom(double factor);\nint rg_display_get_panel(int option);\nvoid rg_display_set_panel(int option, int value);\n")])
+
+          edit(RG + "rg_input.h", [(
+          "void rg_input_load_remap(void);\n",
+          "void rg_input_load_remap(void);\nvoid rg_input_set_turbo(rg_key_t key, bool enabled);\nbool rg_input_get_turbo(rg_key_t key);\n")])
+          edit(RG + "rg_input.c", [
+          ("static volatile int remap_paused = 0;\n",
+           "static volatile int remap_paused = 0;\nstatic volatile uint32_t turbo_keys = 0;\n"),
+          ("    rg_input_reset_remap();\n    const rg_app_t *app = rg_system_get_app();\n",
+           "    rg_input_reset_remap();\n    turbo_keys = 0;\n    const rg_app_t *app = rg_system_get_app();\n"),
+          ("    if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))\n        return;\n",
+           "    turbo_keys = (uint32_t)rg_settings_get_number(NS_FILE, \"TurboKeys\", 0);\n    if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))\n        return;\n"),
+          ("static uint32_t apply_remap(uint32_t state)\n{\n    if (!remap_active || remap_paused > 0)\n        return state;\n",
+           "static uint32_t apply_remap_keys(uint32_t state)\n{\n    if (!remap_active)\n        return state;\n"),
+          ("static void input_task(void *arg)\n{",
+          """void rg_input_set_turbo(rg_key_t key, bool enabled)
+          {
+              if (enabled)
+                  turbo_keys |= key;
+              else
+                  turbo_keys &= ~(uint32_t)key;
+          }
+
+          bool rg_input_get_turbo(rg_key_t key)
+          {
+              return (turbo_keys & key) != 0;
+          }
+
+          static uint32_t apply_remap(uint32_t state)
+          {
+              if (remap_paused > 0)
+                  return state;
+              state = apply_remap_keys(state);
+              uint32_t turbo = turbo_keys;
+              if (turbo && (state & turbo) && ((rg_system_timer() / 40000) & 1))
+                  state &= ~turbo;
+              return state;
+          }
+
+          static void input_task(void *arg)
+          {"""),
+          ])
+
+          edit(RG + "rg_gui.c", [
+          ("static void button_remap_save(void)\n{",
+          """static void turbo_save(void)
+          {
+              uint32_t mask = (rg_input_get_turbo(RG_KEY_A) ? RG_KEY_A : 0) | (rg_input_get_turbo(RG_KEY_B) ? RG_KEY_B : 0);
+              if (mask)
+                  rg_settings_set_number(NS_FILE, "TurboKeys", mask);
+              else
+                  rg_settings_delete(NS_FILE, "TurboKeys");
+          }
+
+          static rg_gui_event_t turbo_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              rg_key_t key = (rg_key_t)option->arg;
+              bool on = rg_input_get_turbo(key);
+              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+              {
+                  on = !on;
+                  rg_input_set_turbo(key, on);
+                  turbo_save();
+              }
+              strcpy(option->value, on ? "On" : "Off");
+              return RG_DIALOG_VOID;
+          }
+
+          static void button_test_draw(uint32_t state)
+          {
+              static const struct { const char *name; uint32_t key; } keys[8] = {
+                  {"UP", RG_KEY_UP}, {"DOWN", RG_KEY_DOWN}, {"LEFT", RG_KEY_LEFT}, {"RIGHT", RG_KEY_RIGHT},
+                  {"A", RG_KEY_A}, {"B", RG_KEY_B}, {"START", RG_KEY_START}, {"SELECT", RG_KEY_SELECT},
+              };
+              rg_gui_draw_rect(0, 0, RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, 0, 0, C_BLACK);
+              rg_gui_draw_text(RG_GUI_CENTER, 2, 0, "Button test", C_WHITE, C_BLACK, 0);
+              for (int i = 0; i < 8; ++i)
+              {
+                  bool down = (state & keys[i].key) != 0;
+                  int x = 6 + (i / 4) * 78;
+                  int y = 20 + (i % 4) * 18;
+                  rg_gui_draw_text(x, y, 70, keys[i].name, down ? C_BLACK : C_WHITE, down ? C_LIME : C_DIM_GRAY, RG_TEXT_ALIGN_CENTER);
+              }
+              rg_gui_draw_text(RG_GUI_CENTER, RG_SCREEN_HEIGHT - 18, 0, "SELECT+START = exit", C_GRAY, C_BLACK, 0);
+          }
+
+          static rg_gui_event_t button_test_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+                  uint32_t last = 0xFFFFFFFF;
+                  while (true)
+                  {
+                      uint32_t state = rg_input_read_gamepad();
+                      if (state & RG_KEY_MENU)
+                          break;
+                      if (state != last)
+                      {
+                          button_test_draw(state);
+                          last = state;
+                      }
+                      rg_task_delay(20);
+                  }
+                  rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+                  return RG_DIALOG_REDRAW;
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t turbo_test_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  const rg_gui_option_t options[] = {
+                      {RG_KEY_A, _("Turbo A"),     "-",  RG_DIALOG_FLAG_NORMAL, &turbo_opt_cb},
+                      {RG_KEY_B, _("Turbo B"),     "-",  RG_DIALOG_FLAG_NORMAL, &turbo_opt_cb},
+                      RG_DIALOG_SEPARATOR,
+                      {0,        _("Button test"), NULL, RG_DIALOG_FLAG_NORMAL, &button_test_cb},
+                      RG_DIALOG_END,
+                  };
+                  rg_gui_dialog(_("Turbo & test"), options, 0);
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          #ifdef RG_SCREEN_PANEL_TWEAKS
+          static rg_gui_event_t panel_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              static const char *const names[4][2] = {{"Off", "On"}, {"RGB", "BGR"}, {"Off", "On"}, {"Normal", "Alt"}};
+              int idx = (int)option->arg;
+              int value = rg_display_get_panel(idx);
+              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
+              {
+                  value = !value;
+                  rg_display_set_panel(idx, value);
+              }
+              strcpy(option->value, names[idx][value ? 1 : 0]);
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t panel_fix_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              if (event == RG_DIALOG_ENTER)
+              {
+                  const rg_gui_option_t options[] = {
+                      {0, _("Flip 180"), "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      {1, _("Colors"),   "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      {2, _("Invert"),   "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      {3, _("Gamma"),    "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
+                      RG_DIALOG_END,
+                  };
+                  rg_gui_dialog(_("Screen fixes"), options, 0);
+              }
+              return RG_DIALOG_VOID;
+          }
+          #endif
+
+          static void button_remap_save(void)
+          {"""),
+          ("        rg_input_reset_remap();\n        rg_settings_delete(NS_FILE, \"ButtonMap\");\n",
+           "        rg_input_reset_remap();\n        rg_input_set_turbo(RG_KEY_A, false);\n        rg_input_set_turbo(RG_KEY_B, false);\n        rg_settings_delete(NS_FILE, \"ButtonMap\");\n        rg_settings_delete(NS_FILE, \"TurboKeys\");\n"),
+          ("        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n",
+           "        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n        {0, _(\"Turbo & test\"),  NULL, RG_DIALOG_FLAG_NORMAL, &turbo_test_cb},\n        #ifdef RG_SCREEN_PANEL_TWEAKS\n        {0, _(\"Screen fixes\"),  NULL, RG_DIALOG_FLAG_NORMAL, &panel_fix_cb},\n        #endif\n"),
+          ("        {0, _(\"Language\"),      \"-\", RG_DIALOG_FLAG_NORMAL, &language_cb},\n",
+           "        {0, _(\"Language\"),      \"-\", RG_DIALOG_FLAG_NORMAL, &language_cb},\n        #ifdef RG_SCREEN_PANEL_TWEAKS\n        {0, _(\"Screen fixes\"),  NULL, RG_DIALOG_FLAG_NORMAL, &panel_fix_cb},\n        #endif\n"),
+          ])
+          print("features patch applied")
+
+          FEATURES_EOF
+          python3 /tmp/features_patch.py
+
+      - name: In-game cheat codes menu (SD list + per-game toggles)
+        if: ${{ inputs.with_cheats }}
+        run: |
+          cd retro-go
+          cat > components/retro-go/rg_cheats.c <<'RGCHEATS_EOF'
+          // In-game cheat code manager (SD file: retro-go/cheats.txt).
+          // Format per line: <rom_basename_or_*>|Name|ADDR:VALUE
+          // Example: Link's Awakening|Infinite Hearts|C123:0C
+          #include "rg_system.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <strings.h>
+
+          #define CHEATS_FILE       RG_BASE_PATH "/cheats.txt"
+          #define CHEATS_MAX        16
+          #define CHEATS_SETTING    "CheatMask"
+
+          typedef struct
+          {
+              char name[28];
+              uint32_t addr;
+              uint8_t value;
+              bool enabled;
+          } rg_cheat_entry_t;
+
+          static rg_cheat_entry_t cheats[CHEATS_MAX];
+          static int cheat_count = 0;
+          static bool cheats_loaded = false;
+
+          // Optional core hook: return true if this emulator wrote the byte to RAM.
+          __attribute__((weak)) bool rg_cheat_poke(uint32_t addr, uint8_t value)
+          {
+              (void)addr;
+              (void)value;
+              return false;
+          }
+
+          static void cheats_save_mask(void)
+          {
+              uint32_t mask = 0;
+              for (int i = 0; i < cheat_count && i < 32; ++i)
+              {
+                  if (cheats[i].enabled)
+                      mask |= (1u << i);
+              }
+              if (mask)
+                  rg_settings_set_number(NS_FILE, CHEATS_SETTING, (int)mask);
+              else
+                  rg_settings_delete(NS_FILE, CHEATS_SETTING);
+          }
+
+          static void cheats_load(void)
+          {
+              memset(cheats, 0, sizeof(cheats));
+              cheat_count = 0;
+              cheats_loaded = true;
+
+              const rg_app_t *app = rg_system_get_app();
+              const char *rom_base = (app && app->romPath && app->romPath[0]) ? rg_basename(app->romPath) : "";
+              uint32_t saved_mask = (uint32_t)rg_settings_get_number(NS_FILE, CHEATS_SETTING, 0);
+
+              FILE *fp = fopen(CHEATS_FILE, "rb");
+              if (!fp)
+                  return;
+
+              char line[160];
+              while (fgets(line, sizeof(line), fp) && cheat_count < CHEATS_MAX)
+              {
+                  size_t n = strlen(line);
+                  while (n && (line[n - 1] == '\r' || line[n - 1] == '\n' || line[n - 1] == ' '))
+                      line[--n] = 0;
+                  if (!n || line[0] == '#')
+                      continue;
+
+                  char *scope = line;
+                  char *p1 = strchr(scope, '|');
+                  if (!p1)
+                      continue;
+                  *p1++ = 0;
+
+                  char *p2 = strchr(p1, '|');
+                  if (!p2)
+                      continue;
+                  *p2++ = 0;
+
+                  if (strcmp(scope, "*") != 0 && (!rom_base[0] || strcasestr(rom_base, scope) == NULL))
+                      continue;
+
+                  unsigned int addr = 0, val = 0;
+                  if (sscanf(p2, "%x:%x", &addr, &val) != 2)
+                      continue;
+
+                  rg_cheat_entry_t *c = &cheats[cheat_count];
+                  snprintf(c->name, sizeof(c->name), "%s", p1);
+                  c->addr = (uint32_t)addr;
+                  c->value = (uint8_t)(val & 0xFF);
+                  c->enabled = ((saved_mask >> cheat_count) & 1u) != 0;
+                  cheat_count++;
+              }
+              fclose(fp);
+          }
+
+          static void cheats_apply_enabled(void)
+          {
+              int applied = 0;
+              for (int i = 0; i < cheat_count; ++i)
+              {
+                  if (cheats[i].enabled && rg_cheat_poke(cheats[i].addr, cheats[i].value))
+                      applied++;
+              }
+              if (applied == 0 && cheat_count > 0)
+              {
+                  bool any_on = false;
+                  for (int i = 0; i < cheat_count; ++i)
+                      any_on |= cheats[i].enabled;
+                  if (any_on)
+                      rg_gui_alert("Cheats", "Saved state updated. This core has no live RAM poke hook yet.");
+              }
+          }
+
+          static void cheats_add_custom(void)
+          {
+              char *raw = rg_gui_input_str(_("Add cheat"), _("Name|ADDR:VAL"), "");
+              if (!raw)
+                  return;
+              if (!raw[0])
+              {
+                  free(raw);
+                  return;
+              }
+              FILE *fp = fopen(CHEATS_FILE, "ab");
+              if (fp)
+              {
+                  const rg_app_t *app = rg_system_get_app();
+                  const char *rom_base = (app && app->romPath && app->romPath[0]) ? rg_basename(app->romPath) : "*";
+                  if (strchr(raw, '|'))
+                      fprintf(fp, "%s|%s\n", rom_base, raw);
+                  else
+                      fprintf(fp, "%s|Custom|%s\n", rom_base, raw);
+                  fclose(fp);
+                  cheats_loaded = false;
+                  cheats_load();
+                  rg_gui_alert("Cheats", "Saved to retro-go/cheats.txt");
+              }
+              else
+              {
+                  rg_gui_alert("Cheats", "Could not open retro-go/cheats.txt");
+              }
+              free(raw);
+          }
+
+          static rg_gui_event_t cheat_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              int idx = (int)option->arg;
+              if (idx < 0 || idx >= cheat_count)
+                  return RG_DIALOG_VOID;
+              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT || event == RG_DIALOG_ENTER)
+              {
+                  cheats[idx].enabled = !cheats[idx].enabled;
+                  cheats_save_mask();
+                  cheats_apply_enabled();
+              }
+              snprintf(option->value, sizeof(option->value), "%s", cheats[idx].enabled ? "On" : "Off");
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t cheat_add_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              (void)option;
+              if (event == RG_DIALOG_ENTER)
+              {
+                  cheats_add_custom();
+                  return RG_DIALOG_REDRAW;
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          static rg_gui_event_t cheat_disable_all_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          {
+              (void)option;
+              if (event == RG_DIALOG_ENTER)
+              {
+                  for (int i = 0; i < cheat_count; ++i)
+                      cheats[i].enabled = false;
+                  cheats_save_mask();
+                  return RG_DIALOG_REDRAW;
+              }
+              return RG_DIALOG_VOID;
+          }
+
+          void rg_cheats_menu(void)
+          {
+              if (!cheats_loaded)
+                  cheats_load();
+
+              rg_gui_option_t opts[CHEATS_MAX + 4];
+              int n = 0;
+              for (int i = 0; i < cheat_count; ++i)
+              {
+                  opts[n++] = (rg_gui_option_t){
+                      (intptr_t)i,
+                      cheats[i].name,
+                      cheats[i].enabled ? "On" : "Off",
+                      RG_DIALOG_FLAG_NORMAL,
+                      &cheat_opt_cb,
+                  };
+              }
+              if (cheat_count > 0)
+              {
+                  opts[n++] = RG_DIALOG_SEPARATOR;
+                  opts[n++] = (rg_gui_option_t){0, _("Disable all"), NULL, RG_DIALOG_FLAG_NORMAL, &cheat_disable_all_cb};
+              }
+              opts[n++] = (rg_gui_option_t){0, _("Add code"), NULL, RG_DIALOG_FLAG_NORMAL, &cheat_add_cb};
+              opts[n] = RG_DIALOG_END;
+
+              rg_gui_dialog(_("Cheats"), opts, 0);
+          }
+          RGCHEATS_EOF
+          cat > /tmp/cheats_edits.py <<'CHEATEDITS_EOF'
+          from pathlib import Path
+
+          def edit(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old[:70])
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+
+          RG = "components/retro-go/"
+          assert Path(RG + "rg_cheats.c").exists()
+
+          edit(RG + "rg_gui.h", [(
+              "void rg_gui_game_menu(void);\n",
+              "void rg_gui_game_menu(void);\nvoid rg_cheats_menu(void); // in-game cheats (rg_cheats.c)\n",
+          )])
+
+          edit(RG + "rg_gui.c", [
+              (
+                  '        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
+                  '        {7600, _("Cheats"),          NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
+              ),
+              (
+                  '        case 6000: rg_gui_about_menu(); break;\n',
+                  '        case 7600: rg_cheats_menu(); break;\n        case 6000: rg_gui_about_menu(); break;\n',
+              ),
+          ])
+
+          edit(RG + "CMakeLists.txt", [(
+              "    -O2\n)\n",
+              "    -O2\n)\nset_source_files_properties(rg_cheats.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n",
+          )])
+          print("Cheats patch applied")
+          CHEATEDITS_EOF
+          python3 /tmp/cheats_edits.py
+
+      - name: In-game AI helper (hints, typed questions, screenshot)
+        if: ${{ inputs.with_ai }}
+        run: |
+          cd retro-go
+          cat > components/retro-go/rg_ai.c <<'RGAI_EOF'
+          // In-game AI helper (NVIDIA API, e.g. Nemotron). Added by the ESP32-S3 + ST7735 patch.
+          // Setup: Wi-Fi is saved in the launcher (Options > Wi-Fi). The API key goes in the SD file retro-go/ai.txt
+          #include "rg_system.h"
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <strings.h>
+
+          #if defined(RG_ENABLE_NETWORKING) && (defined(ESP_PLATFORM) || defined(RG_AI_HOSTTEST))
+
+          #include <esp_http_client.h>
+          #include <esp_heap_caps.h>
+          #include <mbedtls/base64.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+          #include <cJSON.h>
+
+          #define AI_URL            "https://integrate.api.nvidia.com/v1/chat/completions"
+          #define AI_CONFIG_FILE    RG_BASE_PATH "/ai.txt"
+          #define AI_SHOT_FILE      RG_BASE_PATH "/ai_shot.png"
+          #define AI_DEFAULT_MODEL  "nvidia/nemotron-3-ultra-550b-a55b"
+          #define AI_DEFAULT_VISION "meta/llama-3.2-11b-vision-instruct"
+          #define AI_RESP_CAP       (48 * 1024)
+          #define AI_REPLY_CAP      2600
+          #define AI_WRAP_COLS      18
+          #define AI_MAX_LINES      200
+
+          typedef struct
+          {
+              char key[128];
+              char model[96];
+              char vision[96];
+          } ai_config_t;
+
+          typedef struct
+          {
+              const char *key;
+              char *body;
+              size_t body_len;
+              char *resp;
+              size_t resp_len;
+              size_t resp_cap;
+              int status;
+              int err;
+              volatile bool done;
+          } ai_req_t;
+
+          static bool ai_load_config(ai_config_t *cfg)
+          {
+              memset(cfg, 0, sizeof(*cfg));
+              snprintf(cfg->model, sizeof(cfg->model), "%s", AI_DEFAULT_MODEL);
+              snprintf(cfg->vision, sizeof(cfg->vision), "%s", AI_DEFAULT_VISION);
+              FILE *fp = fopen(AI_CONFIG_FILE, "rb");
+              if (!fp)
+                  return false;
+              char line[200];
+              while (fgets(line, sizeof(line), fp))
+              {
+                  char *s = line;
+                  while (*s == ' ' || *s == '\t')
+                      s++;
+                  size_t n = strlen(s);
+                  while (n && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
+                      s[--n] = 0;
+                  if (!*s || *s == '#')
+                      continue;
+                  if (strncmp(s, "model=", 6) == 0)
+                      snprintf(cfg->model, sizeof(cfg->model), "%s", s + 6);
+                  else if (strncmp(s, "vision=", 7) == 0)
+                      snprintf(cfg->vision, sizeof(cfg->vision), "%s", s + 7);
+                  else if (strncmp(s, "key=", 4) == 0)
+                      snprintf(cfg->key, sizeof(cfg->key), "%s", s + 4);
+                  else if (!cfg->key[0])
+                      snprintf(cfg->key, sizeof(cfg->key), "%s", s);
+              }
+              fclose(fp);
+              return cfg->key[0] != 0;
+          }
+
+          static const char *ai_console_name(const char *path)
+          {
+              const char *ext = rg_extension(path);
+              if (!ext)
+                  return "retro console";
+              static const struct { const char *ext, *name; } map[] = {
+                  {"nes", "NES"}, {"fds", "Famicom Disk System"}, {"gb", "Game Boy"}, {"gbc", "Game Boy Color"},
+                  {"sfc", "Super Nintendo"}, {"smc", "Super Nintendo"}, {"sms", "Sega Master System"},
+                  {"gg", "Sega Game Gear"}, {"md", "Sega Mega Drive"}, {"gen", "Sega Mega Drive"}, {"smd", "Sega Mega Drive"},
+                  {"col", "ColecoVision"}, {"pce", "PC Engine"}, {"lnx", "Atari Lynx"}, {"wad", "DOOM"},
+                  {"gw", "Game & Watch"}, {"mx1", "MSX"}, {"mx2", "MSX"}, {"rom", "MSX"}, {"dsk", "MSX"}, {"cas", "MSX"},
+              };
+              for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
+              {
+                  if (strcasecmp(ext, map[i].ext) == 0)
+                      return map[i].name;
+              }
+              return "retro console";
+          }
+
+          static void ai_game_title(const char *path, char *out, size_t cap)
+          {
+              const char *base = rg_basename(path);
+              size_t o = 0;
+              int depth = 0;
+              for (const char *p = base; *p && o + 1 < cap; ++p)
+              {
+                  char c = *p;
+                  if (c == '(' || c == '[')
+                  {
+                      depth++;
+                      continue;
+                  }
+                  if (c == ')' || c == ']')
+                  {
+                      if (depth > 0)
+                          depth--;
+                      continue;
+                  }
+                  if (depth > 0)
+                      continue;
+                  if (c == '.' && strchr(p + 1, '.') == NULL)
+                      break;
+                  if (c == '_')
+                      c = ' ';
+                  if ((unsigned char)c < 0x20 || (unsigned char)c >= 0x80)
+                      continue;
+                  out[o++] = c;
+              }
+              while (o > 0 && out[o - 1] == ' ')
+                  o--;
+              out[o] = 0;
+              if (!out[0])
+                  snprintf(out, cap, "unknown game");
+          }
+
+          static size_t ai_json_escape(char *dst, size_t cap, const char *src)
+          {
+              size_t o = 0;
+              for (; *src && o + 8 < cap; ++src)
+              {
+                  unsigned char c = (unsigned char)*src;
+                  if (c == '"' || c == '\\')
+                  {
+                      dst[o++] = '\\';
+                      dst[o++] = (char)c;
+                  }
+                  else if (c == '\n')
+                  {
+                      dst[o++] = '\\';
+                      dst[o++] = 'n';
+                  }
+                  else if (c < 0x20)
+                      dst[o++] = ' ';
+                  else if (c >= 0x80)
+                      dst[o++] = '?';
+                  else
+                      dst[o++] = (char)c;
+              }
+              dst[o] = 0;
+              return o;
+          }
+
+          static void ai_sanitize(const char *in, char *out, size_t cap)
+          {
+              const char *think = strstr(in, "</think>");
+              if (think)
+                  in = think + 8;
+              size_t o = 0, n = strlen(in);
+              for (size_t i = 0; i < n && o + 4 < cap;)
+              {
+                  unsigned char c = (unsigned char)in[i];
+                  if (c < 0x80)
+                  {
+                      if (c == '\r')
+                      {
+                          i++;
+                          continue;
+                      }
+                      if (c == '\t')
+                          c = ' ';
+                      if (c == '*' || c == '`' || c == '#')
+                      {
+                          i++;
+                          continue;
+                      }
+                      out[o++] = (char)c;
+                      i++;
+                      continue;
+                  }
+                  int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+                  if (c == 0xE2 && i + 2 < n && (unsigned char)in[i + 1] == 0x80)
+                  {
+                      unsigned char c2 = (unsigned char)in[i + 2];
+                      if (c2 == 0x98 || c2 == 0x99)
+                          out[o++] = '\'';
+                      else if (c2 == 0x9C || c2 == 0x9D)
+                          out[o++] = '"';
+                      else if (c2 == 0x93 || c2 == 0x94 || c2 == 0xA2)
+                          out[o++] = '-';
+                      else if (c2 == 0xA6)
+                      {
+                          out[o++] = '.';
+                          out[o++] = '.';
+                          out[o++] = '.';
+                      }
+                  }
+                  else if (c == 0xC2 && i + 1 < n && (unsigned char)in[i + 1] == 0xA0)
+                      out[o++] = ' ';
+                  i += len;
+              }
+              out[o] = 0;
+              size_t lead = 0;
+              while (out[lead] == ' ' || out[lead] == '\n')
+                  lead++;
+              if (lead)
+                  memmove(out, out + lead, o - lead + 1);
+          }
+
+          static int ai_wrap(const char *src, char *out, size_t cap, char **lines, int max_lines, int cols)
+          {
+              size_t o = 0;
+              int n = 0, col = 0, last_space = -1;
+              lines[n++] = out;
+              for (const char *p = src; *p && o + 3 < cap && n < max_lines; ++p)
+              {
+                  char c = *p;
+                  if (c == '\n')
+                  {
+                      out[o++] = 0;
+                      lines[n++] = out + o;
+                      col = 0;
+                      last_space = -1;
+                      continue;
+                  }
+                  if (c == ' ' && col == 0)
+                      continue;
+                  out[o++] = c;
+                  col++;
+                  if (c == ' ')
+                      last_space = (int)o - 1;
+                  if (col > cols)
+                  {
+                      if (last_space >= 0)
+                      {
+                          out[last_space] = 0;
+                          lines[n++] = out + last_space + 1;
+                          col = (int)o - (last_space + 1);
+                          last_space = -1;
+                      }
+                      else
+                      {
+                          char ch = out[o - 1];
+                          out[o - 1] = 0;
+                          out[o++] = ch;
+                          lines[n++] = out + (o - 1);
+                          col = 1;
+                      }
+                  }
+              }
+              out[o] = 0;
+              return n;
+          }
+
+          static void ai_viewer(const char *title, const char *text, bool is_error)
+          {
+              char *wrapped = rg_alloc(strlen(text) * 2 + 64, MEM_SLOW);
+              char **lines = rg_alloc(sizeof(char *) * AI_MAX_LINES, MEM_SLOW);
+              if (!wrapped || !lines)
+              {
+                  free(wrapped);
+                  free(lines);
+                  rg_gui_alert(title, text);
+                  return;
+              }
+              int count = ai_wrap(text, wrapped, strlen(text) * 2 + 64, lines, AI_MAX_LINES, AI_WRAP_COLS);
+              const int line_h = 11, rows = (RG_SCREEN_HEIGHT - 30) / line_h;
+              int top = 0;
+              bool redraw = true;
+              rg_input_pause_remap(true);
+              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+              while (true)
+              {
+                  if (redraw)
+                  {
+                      rg_gui_draw_rect(0, 0, RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, 0, 0, C_BLACK);
+                      rg_gui_draw_text(4, 2, RG_SCREEN_WIDTH - 8, title, is_error ? C_RED : C_LIME, C_BLACK, 0);
+                      for (int r = 0; r < rows && top + r < count; ++r)
+                          rg_gui_draw_text(4, 16 + r * line_h, RG_SCREEN_WIDTH - 8, lines[top + r], C_WHITE, C_BLACK, 0);
+                      rg_gui_draw_text(4, RG_SCREEN_HEIGHT - 12, RG_SCREEN_WIDTH - 8,
+                                       count > rows ? "UP/DOWN scroll  B exit" : "B = exit", C_GRAY, C_BLACK, 0);
+                      redraw = false;
+                  }
+                  uint32_t keys = rg_input_read_gamepad();
+                  if (keys & (RG_KEY_B | RG_KEY_A | RG_KEY_MENU))
+                      break;
+                  if ((keys & RG_KEY_DOWN) && top + rows < count)
+                  {
+                      top++;
+                      redraw = true;
+                  }
+                  else if ((keys & RG_KEY_UP) && top > 0)
+                  {
+                      top--;
+                      redraw = true;
+                  }
+                  else if ((keys & RG_KEY_RIGHT) && top + rows < count)
+                  {
+                      top = RG_MIN(top + rows, count - rows);
+                      redraw = true;
+                  }
+                  else if ((keys & RG_KEY_LEFT) && top > 0)
+                  {
+                      top = RG_MAX(top - rows, 0);
+                      redraw = true;
+                  }
+                  rg_task_delay(redraw ? 110 : 30);
+              }
+              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+              rg_input_pause_remap(false);
+              free(wrapped);
+              free(lines);
+          }
+
+          static bool ai_connect(void)
+          {
+              if (!rg_network_init())
+              {
+                  rg_gui_alert("AI helper", "Wi-Fi is not available in this build.");
+                  return false;
+              }
+              if (rg_network_get_info().state == RG_NETWORK_CONNECTED)
+                  return true;
+
+              int slot = (int)rg_settings_get_number(NS_WIFI, "Slot", 0);
+              rg_wifi_config_t config = {0};
+              if (!rg_network_wifi_read_config(slot, &config) || !config.ssid[0])
+              {
+                  rg_gui_alert("No Wi-Fi saved", "Open the launcher, then Options > Wi-Fi, and save your network first.");
+                  return false;
+              }
+              rg_gui_draw_message("Connecting Wi-Fi...");
+              rg_network_wifi_stop();
+              rg_network_wifi_set_config(&config);
+              if (!rg_network_wifi_start())
+              {
+                  rg_gui_alert("AI helper", "Could not start Wi-Fi.");
+                  return false;
+              }
+              int64_t timeout = rg_system_timer() + 20 * 1000000;
+              while (rg_network_get_info().state != RG_NETWORK_CONNECTED)
+              {
+                  if (rg_system_timer() > timeout)
+                  {
+                      rg_network_wifi_stop();
+                      rg_gui_alert("AI helper", "Wi-Fi did not connect. Check the name and password in the launcher.");
+                      return false;
+                  }
+                  rg_task_delay(100);
+              }
+              return true;
+          }
+
+          static esp_err_t ai_http_event(esp_http_client_event_t *evt)
+          {
+              ai_req_t *r = (ai_req_t *)evt->user_data;
+              if (evt->event_id == HTTP_EVENT_ON_DATA && r && evt->data_len > 0)
+              {
+                  size_t n = (size_t)evt->data_len;
+                  if (r->resp_len + n >= r->resp_cap)
+                      n = r->resp_cap - 1 - r->resp_len;
+                  memcpy(r->resp + r->resp_len, evt->data, n);
+                  r->resp_len += n;
+                  r->resp[r->resp_len] = 0;
+              }
+              return ESP_OK;
+          }
+
+          static void ai_request_task(void *arg)
+          {
+              ai_req_t *r = (ai_req_t *)arg;
+              esp_http_client_config_t cfg = {
+                  .url = AI_URL,
+                  .method = HTTP_METHOD_POST,
+                  .timeout_ms = 60000,
+                  .event_handler = ai_http_event,
+                  .user_data = r,
+                  .buffer_size = 2048,
+                  .buffer_size_tx = 1024,
+              };
+              esp_http_client_handle_t client = esp_http_client_init(&cfg);
+              if (!client)
+              {
+                  r->err = -1;
+                  r->done = true;
+                  vTaskDelete(NULL);
+                  return;
+              }
+              char auth[200];
+              snprintf(auth, sizeof(auth), "Bearer %s", r->key);
+              esp_http_client_set_header(client, "Content-Type", "application/json");
+              esp_http_client_set_header(client, "Authorization", auth);
+              esp_http_client_set_post_field(client, r->body, (int)r->body_len);
+              esp_err_t err = esp_http_client_perform(client);
+              r->err = (err == ESP_OK) ? 0 : (int)err;
+              r->status = esp_http_client_get_status_code(client);
+              esp_http_client_cleanup(client);
+              r->done = true;
+              vTaskDelete(NULL);
+          }
+
+          static char *ai_build_body(const char *model, const char *system, const char *user, const char *image_b64, size_t *len_out)
+          {
+              size_t b64len = image_b64 ? strlen(image_b64) : 0;
+              size_t cap = 2048 + (strlen(system) + strlen(user)) * 2 + b64len;
+              char *body = rg_alloc(cap, MEM_SLOW);
+              if (!body)
+                  return NULL;
+              size_t o = 0;
+              o += snprintf(body + o, cap - o, "{\"model\":\"%s\",\"temperature\":0.5,\"top_p\":0.9,\"max_tokens\":420,"
+                                                "\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":\"", model);
+              o += ai_json_escape(body + o, cap - o, system);
+              o += snprintf(body + o, cap - o, "\"},{\"role\":\"user\",\"content\":\"");
+              o += ai_json_escape(body + o, cap - o, user);
+              if (image_b64)
+              {
+                  o += snprintf(body + o, cap - o, " <img src=\\\"data:image/png;base64,");
+                  memcpy(body + o, image_b64, b64len);
+                  o += b64len;
+                  o += snprintf(body + o, cap - o, "\\\" />");
+              }
+              o += snprintf(body + o, cap - o, "\"}]}");
+              *len_out = o;
+              return body;
+          }
+
+          static char *ai_screenshot_base64(void)
+          {
+              if (!rg_emu_screenshot(AI_SHOT_FILE, 0, 0))
+                  return NULL;
+              FILE *fp = fopen(AI_SHOT_FILE, "rb");
+              if (!fp)
+                  return NULL;
+              fseek(fp, 0, SEEK_END);
+              long size = ftell(fp);
+              fseek(fp, 0, SEEK_SET);
+              if (size <= 0 || size > 120 * 1024)
+              {
+                  fclose(fp);
+                  remove(AI_SHOT_FILE);
+                  return NULL;
+              }
+              unsigned char *png = rg_alloc((size_t)size, MEM_SLOW);
+              size_t b64cap = ((size_t)size + 2) / 3 * 4 + 8;
+              char *b64 = rg_alloc(b64cap, MEM_SLOW);
+              if (!png || !b64 || fread(png, 1, (size_t)size, fp) != (size_t)size)
+              {
+                  fclose(fp);
+                  free(png);
+                  free(b64);
+                  return NULL;
+              }
+              fclose(fp);
+              remove(AI_SHOT_FILE);
+              size_t olen = 0;
+              if (mbedtls_base64_encode((unsigned char *)b64, b64cap, &olen, png, (size_t)size) != 0)
+              {
+                  free(png);
+                  free(b64);
+                  return NULL;
+              }
+              b64[olen] = 0;
+              free(png);
+              return b64;
+          }
+
+          static void ai_error_text(const ai_req_t *r, char *out, size_t cap)
+          {
+              if (r->err != 0 && r->status <= 0)
+              {
+                  snprintf(out, cap, "Could not reach the AI server (error %d). Check your Wi-Fi.", r->err);
+                  return;
+              }
+              const char *hint = "";
+              if (r->status == 401 || r->status == 403)
+                  hint = " Wrong or expired API key. Check retro-go/ai.txt.";
+              else if (r->status == 404)
+                  hint = " Model not found. Check model= in retro-go/ai.txt.";
+              else if (r->status == 429)
+                  hint = " Too many requests. Wait a minute and try again.";
+              char detail[160] = "";
+              cJSON *root = r->resp_len ? cJSON_Parse(r->resp) : NULL;
+              if (root)
+              {
+                  const cJSON *e = cJSON_GetObjectItem(root, "error");
+                  const cJSON *m = cJSON_IsObject(e) ? cJSON_GetObjectItem(e, "message") : NULL;
+                  if (!cJSON_IsString(m))
+                      m = cJSON_GetObjectItem(root, "detail");
+                  if (cJSON_IsString(m) && m->valuestring)
+                      snprintf(detail, sizeof(detail), " %s", m->valuestring);
+                  cJSON_Delete(root);
+              }
+              snprintf(out, cap, "AI error %d.%s%s", r->status, hint, detail);
+          }
+
+          static void ai_ask(const char *question, bool with_screen)
+          {
+              ai_config_t cfg;
+              if (!ai_load_config(&cfg))
+              {
+                  rg_gui_alert("AI key missing", "Put your NVIDIA API key on the first line of the SD file retro-go/ai.txt");
+                  return;
+              }
+              if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 60 * 1024)
+              {
+                  rg_gui_alert("AI helper", "Not enough free memory for the network. Try quitting and starting the game again.");
+                  return;
+              }
+              if (!ai_connect())
+                  return;
+
+              const rg_app_t *app = rg_system_get_app();
+              char title[72];
+              ai_game_title(app->romPath, title, sizeof(title));
+              char system[420];
+              snprintf(system, sizeof(system),
+                       "You are a friendly retro video game helper shown on a tiny 160x128 pixel screen. "
+                       "The player is playing \"%s\" on the %s. Reply in short plain text, at most 8 short lines. "
+                       "No markdown, no emojis. Give practical hints and avoid big spoilers. "
+                       "If you are not sure about this exact game, say so briefly and give general advice.",
+                       title, ai_console_name(app->romPath));
+
+              char *b64 = NULL;
+              if (with_screen)
+              {
+                  rg_gui_draw_message("Taking screenshot...");
+                  b64 = ai_screenshot_base64();
+                  if (!b64)
+                  {
+                      rg_network_wifi_stop();
+                      rg_gui_alert("AI helper", "Could not take a screenshot.");
+                      return;
+                  }
+              }
+
+              size_t body_len = 0;
+              char *body = ai_build_body(with_screen ? cfg.vision : cfg.model, system, question, b64, &body_len);
+              free(b64);
+              ai_req_t *req = rg_alloc(sizeof(ai_req_t), MEM_ANY);
+              char *resp = rg_alloc(AI_RESP_CAP, MEM_SLOW);
+              if (!body || !req || !resp)
+              {
+                  free(body);
+                  free(req);
+                  free(resp);
+                  rg_network_wifi_stop();
+                  rg_gui_alert("AI helper", "Out of memory.");
+                  return;
+              }
+              memset(req, 0, sizeof(*req));
+              req->key = cfg.key;
+              req->body = body;
+              req->body_len = body_len;
+              req->resp = resp;
+              req->resp_cap = AI_RESP_CAP;
+              resp[0] = 0;
+
+              if (xTaskCreatePinnedToCore(&ai_request_task, "rg_ai", 16 * 1024, req, 5, NULL, 0) != pdPASS)
+              {
+                  free(body);
+                  free(req);
+                  free(resp);
+                  rg_network_wifi_stop();
+                  rg_gui_alert("AI helper", "Could not start the request task.");
+                  return;
+              }
+
+              int64_t start = rg_system_timer();
+              int last_sec = -1;
+              while (!req->done)
+              {
+                  int sec = (int)((rg_system_timer() - start) / 1000000);
+                  if (sec != last_sec)
+                  {
+                      last_sec = sec;
+                      rg_gui_draw_message("Thinking... %ds", sec);
+                      rg_gui_draw_hourglass();
+                  }
+                  rg_task_delay(100);
+              }
+
+              char *reply = rg_alloc(AI_REPLY_CAP, MEM_SLOW);
+              bool ok = false;
+              if (reply)
+              {
+                  reply[0] = 0;
+                  if (req->err == 0 && req->status >= 200 && req->status < 300)
+                  {
+                      cJSON *root = cJSON_Parse(resp);
+                      if (root)
+                      {
+                          const cJSON *choices = cJSON_GetObjectItem(root, "choices");
+                          const cJSON *first = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
+                          const cJSON *msg = first ? cJSON_GetObjectItem(first, "message") : NULL;
+                          const cJSON *content = msg ? cJSON_GetObjectItem(msg, "content") : NULL;
+                          if (cJSON_IsString(content) && content->valuestring && content->valuestring[0])
+                          {
+                              ai_sanitize(content->valuestring, reply, AI_REPLY_CAP);
+                              ok = reply[0] != 0;
+                          }
+                          cJSON_Delete(root);
+                      }
+                      if (!ok)
+                          snprintf(reply, AI_REPLY_CAP, "The AI sent an empty answer. Try again, or pick a different model in retro-go/ai.txt.");
+                  }
+                  else
+                  {
+                      ai_error_text(req, reply, AI_REPLY_CAP);
+                  }
+              }
+
+              rg_network_wifi_stop();
+              free(body);
+              free(resp);
+              free(req);
+              if (reply)
+              {
+                  ai_viewer(ok ? "AI helper" : "AI error", reply, !ok);
+                  free(reply);
+              }
+          }
+
+          static void ai_setup_help(void)
+          {
+              ai_viewer("AI setup",
+                        "1) Launcher > Options > Wi-Fi: save your network.\n"
+                        "2) On the SD card make the file retro-go/ai.txt\n"
+                        "3) First line: your NVIDIA API key (nvapi-...).\n"
+                        "Optional lines:\n"
+                        "model=nvidia/...\n"
+                        "vision=meta/llama-3.2-11b-vision-instruct\n"
+                        "Then pick a question in AI helper.",
+                        false);
+          }
+
+          void rg_ai_helper(void)
+          {
+              const rg_gui_option_t choices[] = {
+                  {1, _("I'm stuck: hint"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {2, _("Look at my screen"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {3, _("Type a question"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {4, _("How to beat boss"),  NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {5, _("Where do I go?"),    NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {6, _("Controls & tips"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {7, _("Setup help"),        NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  RG_DIALOG_END,
+              };
+              int sel = (int)rg_gui_dialog(_("AI helper"), choices, 0);
+              switch (sel)
+              {
+              case 1:
+                  ai_ask("I am stuck on a level and need a hint. Give me three short tips on what to try next.", false);
+                  break;
+              case 2:
+                  ai_ask("This is a screenshot of my game right now. I am stuck here. Tell me what to do next in three short steps.", true);
+                  break;
+              case 3:
+              {
+                  char *typed = rg_gui_input_str(_("Ask the AI"), _("Your question:"), "");
+                  if (typed && typed[0])
+                  {
+                      char question[240];
+                      snprintf(question, sizeof(question), "%.200s", typed);
+                      free(typed);
+                      ai_ask(question, false);
+                  }
+                  else
+                      free(typed);
+                  break;
+              }
+              case 4:
+                  ai_ask("How do I beat the current boss or the toughest enemy in this game? Give three short tips.", false);
+                  break;
+              case 5:
+                  ai_ask("I am lost and do not know where to go next. Give me a short hint about what to look for.", false);
+                  break;
+              case 6:
+                  ai_ask("Explain the controls and give three useful tips for this game.", false);
+                  break;
+              case 7:
+                  ai_setup_help();
+                  break;
+              default:
+                  break;
+              }
+          }
+
+          #else
+
+          void rg_ai_helper(void)
+          {
+              rg_gui_alert("AI helper", "Not available in this build.");
+          }
+
+          #endif
+
+          RGAI_EOF
+          cat > /tmp/ai_edits.py <<'AIEDITS_EOF'
+          from pathlib import Path
+
+          def edit(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old[:70])
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
+
+          RG = "components/retro-go/"
+          assert Path(RG + "rg_ai.c").exists()
+
+          edit(RG + "rg_gui.h", [("void rg_gui_game_menu(void);\n",
+                                 "void rg_gui_game_menu(void);\nvoid rg_ai_helper(void); // in-game AI hints (rg_ai.c)\n")])
+
+          edit(RG + "rg_gui.c", [
+           ('        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
+            '        {7500, _("AI helper"),       NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n'),
+           ('        case 6000: rg_gui_about_menu(); break;\n',
+            '        case 7500: rg_ai_helper(); break;\n        case 6000: rg_gui_about_menu(); break;\n'),
+          ])
+
+          edit(RG + "CMakeLists.txt", [("    -O2\n)\n",
+           "    -O2\n)\nset_source_files_properties(rg_ai.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n")])
+
+          sdk = Path(RG + "targets/esp32-s3-st7735/sdkconfig")
+          sdk.write_text(sdk.read_text().rstrip("\n") + "\n\n# AI helper: network buffers in PSRAM\nCONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y\nCONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y\n")
+          print("AI helper patch applied")
+
+          AIEDITS_EOF
+          python3 /tmp/ai_edits.py
+
+      - name: Build image
+        run: |
+          cd retro-go
+          . /opt/esp/idf/export.sh
+          python rg_tool.py --target=esp32-s3-st7735 build-img
+          ls -la *.img
+
+      - name: Upload image
+        uses: actions/upload-artifact@v4
         with:
-          name: 44vba-esp32s3-bins
-          path: |
-            44vba/port-esp32s3/build/bootloader/bootloader.bin
-            44vba/port-esp32s3/build/partition_table/partition-table.bin
-            44vba/port-esp32s3/build/*.bin
+          name: retro-go-image
+          path: retro-go/*.img
