@@ -749,18 +749,15 @@ jobs:
         run: |
           cd retro-go
           cat > components/retro-go/rg_cheats.c <<'RGCHEATS_EOF'
-          // In-game cheat code manager (SD file: retro-go/cheats.txt).
-          // Format per line: <rom_basename_or_*>|Name|ADDR:VALUE
-          // Example: Link's Awakening|Infinite Hearts|C123:0C
           #include "rg_system.h"
+          #include <ctype.h>
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
-          #include <strings.h>
 
-          #define CHEATS_FILE       RG_BASE_PATH "/cheats.txt"
-          #define CHEATS_MAX        16
-          #define CHEATS_SETTING    "CheatMask"
+          #define CHEATS_FILE    RG_BASE_PATH "/cheats.txt"
+          #define CHEATS_MAX     16
+          #define CHEATS_SETTING "CheatMask"
 
           typedef struct
           {
@@ -774,11 +771,26 @@ jobs:
           static int cheat_count = 0;
           static bool cheats_loaded = false;
 
-          // Optional core hook: return true if this emulator wrote the byte to RAM.
           __attribute__((weak)) bool rg_cheat_poke(uint32_t addr, uint8_t value)
           {
               (void)addr;
               (void)value;
+              return false;
+          }
+
+          static bool contains_ci(const char *haystack, const char *needle)
+          {
+              if (!haystack || !needle || !*needle)
+                  return false;
+              size_t nlen = strlen(needle);
+              for (const char *p = haystack; *p; ++p)
+              {
+                  size_t i = 0;
+                  while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+                      i++;
+                  if (i == nlen)
+                      return true;
+              }
               return false;
           }
 
@@ -830,7 +842,7 @@ jobs:
                       continue;
                   *p2++ = 0;
 
-                  if (strcmp(scope, "*") != 0 && (!rom_base[0] || strcasestr(rom_base, scope) == NULL))
+                  if (strcmp(scope, "*") != 0 && (!rom_base[0] || !contains_ci(rom_base, scope)))
                       continue;
 
                   unsigned int addr = 0, val = 0;
@@ -850,50 +862,18 @@ jobs:
           static void cheats_apply_enabled(void)
           {
               int applied = 0;
+              bool any_on = false;
               for (int i = 0; i < cheat_count; ++i)
               {
-                  if (cheats[i].enabled && rg_cheat_poke(cheats[i].addr, cheats[i].value))
-                      applied++;
+                  if (cheats[i].enabled)
+                  {
+                      any_on = true;
+                      if (rg_cheat_poke(cheats[i].addr, cheats[i].value))
+                          applied++;
+                  }
               }
-              if (applied == 0 && cheat_count > 0)
-              {
-                  bool any_on = false;
-                  for (int i = 0; i < cheat_count; ++i)
-                      any_on |= cheats[i].enabled;
-                  if (any_on)
-                      rg_gui_alert("Cheats", "Saved state updated. This core has no live RAM poke hook yet.");
-              }
-          }
-
-          static void cheats_add_custom(void)
-          {
-              char *raw = rg_gui_input_str(_("Add cheat"), _("Name|ADDR:VAL"), "");
-              if (!raw)
-                  return;
-              if (!raw[0])
-              {
-                  free(raw);
-                  return;
-              }
-              FILE *fp = fopen(CHEATS_FILE, "ab");
-              if (fp)
-              {
-                  const rg_app_t *app = rg_system_get_app();
-                  const char *rom_base = (app && app->romPath && app->romPath[0]) ? rg_basename(app->romPath) : "*";
-                  if (strchr(raw, '|'))
-                      fprintf(fp, "%s|%s\n", rom_base, raw);
-                  else
-                      fprintf(fp, "%s|Custom|%s\n", rom_base, raw);
-                  fclose(fp);
-                  cheats_loaded = false;
-                  cheats_load();
-                  rg_gui_alert("Cheats", "Saved to retro-go/cheats.txt");
-              }
-              else
-              {
-                  rg_gui_alert("Cheats", "Could not open retro-go/cheats.txt");
-              }
-              free(raw);
+              if (any_on && applied == 0)
+                  rg_gui_alert("Cheats", "Saved state updated. No live RAM hook in this core.");
           }
 
           static rg_gui_event_t cheat_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
@@ -908,17 +888,6 @@ jobs:
                   cheats_apply_enabled();
               }
               snprintf(option->value, sizeof(option->value), "%s", cheats[idx].enabled ? "On" : "Off");
-              return RG_DIALOG_VOID;
-          }
-
-          static rg_gui_event_t cheat_add_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              (void)option;
-              if (event == RG_DIALOG_ENTER)
-              {
-                  cheats_add_custom();
-                  return RG_DIALOG_REDRAW;
-              }
               return RG_DIALOG_VOID;
           }
 
@@ -957,49 +926,44 @@ jobs:
                   opts[n++] = RG_DIALOG_SEPARATOR;
                   opts[n++] = (rg_gui_option_t){0, _("Disable all"), NULL, RG_DIALOG_FLAG_NORMAL, &cheat_disable_all_cb};
               }
-              opts[n++] = (rg_gui_option_t){0, _("Add code"), NULL, RG_DIALOG_FLAG_NORMAL, &cheat_add_cb};
+              if (n == 0)
+              {
+                  opts[n++] = (rg_gui_option_t){0, _("No cheats in cheats.txt"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+              }
               opts[n] = RG_DIALOG_END;
 
               rg_gui_dialog(_("Cheats"), opts, 0);
           }
           RGCHEATS_EOF
-          cat > /tmp/cheats_edits.py <<'CHEATEDITS_EOF'
+          python3 - <<'PY'
           from pathlib import Path
 
-          def edit(path, pairs):
-              p = Path(path)
-              s = p.read_text()
-              for old, new in pairs:
-                  assert s.count(old) == 1, (path, old[:70])
-                  s = s.replace(old, new, 1)
-              p.write_text(s)
+          RG = Path("components/retro-go")
+          cmake = RG / "CMakeLists.txt"
+          ctxt = cmake.read_text()
+          if '"rg_cheats.c"' not in ctxt and "rg_cheats.c" not in ctxt:
+              for anchor in ['"rg_ai.c"', '"rg_gui.c"']:
+                  if anchor in ctxt:
+                      ctxt = ctxt.replace(anchor, f'{anchor}\n        "rg_cheats.c"', 1)
+                      break
+          if "rg_cheats.c PROPERTIES COMPILE_FLAGS" not in ctxt:
+              ctxt += '\nset_source_files_properties(rg_cheats.c PROPERTIES COMPILE_FLAGS "-Wno-error")\n'
+          cmake.write_text(ctxt)
 
-          RG = "components/retro-go/"
-          assert Path(RG + "rg_cheats.c").exists()
+          gui_h = RG / "rg_gui.h"
+          gh = gui_h.read_text()
+          if "rg_cheats_menu" not in gh:
+              gh = gh.replace("void rg_gui_game_menu(void);\n", "void rg_gui_game_menu(void);\nvoid rg_cheats_menu(void);\n", 1)
+              gui_h.write_text(gh)
 
-          edit(RG + "rg_gui.h", [(
-              "void rg_gui_game_menu(void);\n",
-              "void rg_gui_game_menu(void);\nvoid rg_cheats_menu(void); // in-game cheats (rg_cheats.c)\n",
-          )])
-
-          edit(RG + "rg_gui.c", [
-              (
-                  '        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
-                  '        {7600, _("Cheats"),          NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
-              ),
-              (
-                  '        case 6000: rg_gui_about_menu(); break;\n',
-                  '        case 7600: rg_cheats_menu(); break;\n        case 6000: rg_gui_about_menu(); break;\n',
-              ),
-          ])
-
-          edit(RG + "CMakeLists.txt", [(
-              "    -O2\n)\n",
-              "    -O2\n)\nset_source_files_properties(rg_cheats.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n",
-          )])
-          print("Cheats patch applied")
-          CHEATEDITS_EOF
-          python3 /tmp/cheats_edits.py
+          gui_c = RG / "rg_gui.c"
+          gc = gui_c.read_text()
+          opt_line = '        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n'
+          if opt_line in gc and "rg_cheats_menu" not in gc:
+              gc = gc.replace(opt_line, '        {7600, _("Cheats"),          NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n' + opt_line, 1)
+              gc = gc.replace('        case 6000: rg_gui_about_menu(); break;\n', '        case 7600: rg_cheats_menu(); break;\n        case 6000: rg_gui_about_menu(); break;\n', 1)
+              gui_c.write_text(gc)
+          PY
 
       - name: In-game AI helper (hints, typed questions, screenshot)
         if: ${{ inputs.with_ai }}
