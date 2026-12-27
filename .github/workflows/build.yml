@@ -775,6 +775,146 @@ jobs:
           ])
           print("features patch applied")
           EOF_FEATURES
+          cat > /tmp/patches/keyboard_patch.py <<'EOF_KEYBOARD'
+          from pathlib import Path
+
+          p = Path("components/retro-go/rg_gui.c")
+          s = p.read_text()
+
+          # Small screens (e.g. 160x128 ST7735): stock keyboard uses key_height=20 and
+          # leaves 40px under the pad. That pushes the input box off-screen and makes
+          # each key ~12px wide, so letters are unreadable.
+
+          old = (
+              "void rg_gui_draw_input_screen(const char *title, const char *message, const char *input_buffer,\n"
+              "                              const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
+              "{\n"
+              "    const int key_width = gui.screen_width / 10 - 4;\n"
+              "    const int key_height = 20;\n"
+              "    const int keyboard_width = current_layout->columns * key_width;\n"
+              "    const int keyboard_height = current_layout->rows * key_height;\n"
+              "    const int keyboard_x = (gui.screen_width - keyboard_width) / 2;\n"
+              "    const int keyboard_y = gui.screen_height - keyboard_height - 40;\n"
+              "    const int input_box_height = 30;\n"
+              "    const int input_box_y = keyboard_y - input_box_height - 10;\n"
+              "    char text_buffer[200];\n"
+          )
+          new = (
+              "void rg_gui_draw_input_screen(const char *title, const char *message, const char *input_buffer,\n"
+              "                              const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
+              "{\n"
+              "    // Adaptive layout for tiny screens (ST7735 160x128)\n"
+              "    const int small = (gui.screen_width < 200 || gui.screen_height < 160);\n"
+              "    const int key_width = small ? (gui.screen_width / 10 - 1) : (gui.screen_width / 10 - 4);\n"
+              "    const int key_height = small ? 14 : 20;\n"
+              "    const int keyboard_width = current_layout->columns * key_width;\n"
+              "    const int keyboard_height = current_layout->rows * key_height;\n"
+              "    const int keyboard_x = (gui.screen_width - keyboard_width) / 2;\n"
+              "    const int footer = small ? 12 : 40;\n"
+              "    const int keyboard_y = gui.screen_height - keyboard_height - footer;\n"
+              "    const int input_box_height = small ? 16 : 30;\n"
+              "    const int gap = small ? 2 : 10;\n"
+              "    const int input_box_y = RG_MAX(keyboard_y - input_box_height - gap, small ? 18 : 40);\n"
+              "    char text_buffer[200];\n"
+          )
+          assert old in s, "draw_input_screen layout block not found"
+          s = s.replace(old, new, 1)
+
+          old = (
+              "void rg_gui_draw_virtual_keyboard(int x_pos, int y_pos, const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
+              "{\n"
+              "    const int key_width = gui.screen_width / 10 - 4;\n"
+              "    const int key_height = 20;\n"
+              "    const int keyboard_width = current_layout->columns * key_width;\n"
+              "    const int keyboard_height = current_layout->rows * key_height;\n"
+              "    const int keyboard_x = get_horizontal_position(x_pos, keyboard_width);\n"
+              "    const int keyboard_y = get_vertical_position(y_pos, keyboard_height);\n"
+              "    const char *layout_ptr = current_layout->layout;\n"
+          )
+          new = (
+              "void rg_gui_draw_virtual_keyboard(int x_pos, int y_pos, const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
+              "{\n"
+              "    const int small = (gui.screen_width < 200 || gui.screen_height < 160);\n"
+              "    const int key_width = small ? (gui.screen_width / 10 - 1) : (gui.screen_width / 10 - 4);\n"
+              "    const int key_height = small ? 14 : 20;\n"
+              "    const int keyboard_width = current_layout->columns * key_width;\n"
+              "    const int keyboard_height = current_layout->rows * key_height;\n"
+              "    const int keyboard_x = get_horizontal_position(x_pos, keyboard_width);\n"
+              "    const int keyboard_y = get_vertical_position(y_pos, keyboard_height);\n"
+              "    const char *layout_ptr = current_layout->layout;\n"
+          )
+          assert old in s, "draw_virtual_keyboard layout block not found"
+          s = s.replace(old, new, 1)
+
+          old = (
+              "// Draw key with same border style as dialog\n"
+              "            rg_gui_draw_rect(x + 1, y + 1, key_width - 2, key_height - 2, 1, border_color, bg_color);\n"
+              "\n"
+              "            // Draw key character\n"
+              "            char key_str[5] = {0, 0, 0, 0, 0};\n"
+              "            int key = rg_utf8_decode(&layout_ptr);\n"
+              "            if (key == ' ')\n"
+              "                strcpy(key_str, \"SP\");\n"
+              "            else\n"
+              "                rg_utf8_encode(key_str, key);\n"
+              "\n"
+              "            rg_gui_draw_text(x + 2, y + 2, key_width - 4, key_str, fg_color, bg_color, RG_TEXT_ALIGN_CENTER);\n"
+          )
+          new = (
+              "// Draw key with same border style as dialog\n"
+              "            const int pad = (key_width < 14) ? 0 : 1;\n"
+              "            rg_gui_draw_rect(x + pad, y + pad, key_width - pad * 2, key_height - pad * 2, 1, border_color, bg_color);\n"
+              "\n"
+              "            // Draw key character (no padding on tiny keys so the glyph fits)\n"
+              "            char key_str[5] = {0, 0, 0, 0, 0};\n"
+              "            int key = rg_utf8_decode(&layout_ptr);\n"
+              "            if (key == ' ')\n"
+              "                strcpy(key_str, \"SP\");\n"
+              "            else\n"
+              "                rg_utf8_encode(key_str, key);\n"
+              "\n"
+              "            rg_gui_draw_text(x + pad, y + pad, key_width - pad * 2, key_str, fg_color, bg_color,\n"
+              "                             RG_TEXT_ALIGN_CENTER | RG_TEXT_NO_PADDING);\n"
+          )
+          assert old in s, "key draw block not found"
+          s = s.replace(old, new, 1)
+
+          old = (
+              "snprintf(text_buffer, sizeof(text_buffer), \"A=Type  B=Backspace  SELECT=%3s  START=OK  MENU/OPT=Cancel\", current_layout->label);\n"
+              "        rg_gui_draw_text(0, gui.screen_height - 15, gui.screen_width, text_buffer, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+          )
+          new = (
+              "if (small)\n"
+              "            snprintf(text_buffer, sizeof(text_buffer), \"A type  B del  SEL=%s  START ok\", current_layout->label);\n"
+              "        else\n"
+              "            snprintf(text_buffer, sizeof(text_buffer), \"A=Type  B=Backspace  SELECT=%3s  START=OK  MENU/OPT=Cancel\", current_layout->label);\n"
+              "        rg_gui_draw_text(0, gui.screen_height - (small ? 11 : 15), gui.screen_width, text_buffer, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+          )
+          assert old in s, "instructions line not found"
+          s = s.replace(old, new, 1)
+
+          old = (
+              "if (title)\n"
+              "            rg_gui_draw_text(0, 10, gui.screen_width, title, gui.style.box_header, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+              "\n"
+              "        // Draw message similar to dialog message\n"
+              "        if (message)\n"
+              "            rg_gui_draw_text(0, title ? 35 : 10, gui.screen_width, message, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+          )
+          new = (
+              "if (title)\n"
+              "            rg_gui_draw_text(0, small ? 1 : 10, gui.screen_width, title, gui.style.box_header, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+              "\n"
+              "        // Draw message similar to dialog message (skip on tiny screens to save space)\n"
+              "        if (message && !small)\n"
+              "            rg_gui_draw_text(0, title ? 35 : 10, gui.screen_width, message, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+          )
+          assert old in s, "title/message block not found"
+          s = s.replace(old, new, 1)
+
+          p.write_text(s)
+          print("keyboard patch applied (small-screen layout)")
+          EOF_KEYBOARD
           cat > /tmp/patches/rg_cheats.c <<'EOF_CHEATS_C'
           // Cheat codes. Added by the ESP32-S3 + ST7735 patch.
           // Game menu > Cheats: add codes with the on-screen keyboard, switch each one On/Off. They are saved per game.
@@ -1981,10 +2121,10 @@ jobs:
           sys.exit(1 if bad else 0)
           EOF_VERIFY
 
-      - name: 4. Apply the core improvements (sharp Game Boy text, button remap, screen fixes, turbo)
+      - name: 4. Apply the core improvements (sharp Game Boy text, button remap, screen fixes, turbo, small-screen keyboard)
         run: |
           cd retro-go
-          for p in crop_patch remap_patch features_patch; do
+          for p in crop_patch remap_patch features_patch keyboard_patch; do
             echo "== $p"
             python3 /tmp/patches/$p.py
           done
@@ -2077,17 +2217,36 @@ jobs:
           IN GAME
             SELECT+START = game menu, SELECT+A = options.
             Game menu > Cheats, AI helper. Options > Buttons, Turbo & test, Screen fixes.
+            On-screen keyboard (cheats / AI question): A=type, B=backspace, SELECT=ABC/abc/!@#, START=OK.
 
           CHEATS (per game, typed on the device)
             Game Boy / Color : GameShark, 8 digits, like 01FF2DD0 (only codes starting with 01)
             NES              : RAM code AAAA:VV, like 075A:09 (not Game Genie letters)
             SNES             : Pro Action Replay, 8 digits, like 7E0DBE05 (RAM codes 7E/7F)
+            Codes are saved under /sd/retro-go/cheats/<romname>.cht
 
-          AI HELPER SETUP
-            1) Launcher > Options > Wi-Fi: save your network.
-            2) SD card file retro-go/ai.txt, first line = your NVIDIA API key.
-               Optional lines: model=...  vision=...
-            Never put the key in the workflow file.
+          AI HELPER SETUP (what must be on the SD card)
+            Folder layout on the SD card root:
+              retro-go/
+                ai.txt          <-- required for AI
+                (optional) other retro-go folders created automatically
+
+            Create the file:  /sd/retro-go/ai.txt
+            Contents (plain text, one setting per line):
+
+              nvapi-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+              model=nvidia/nemotron-3-ultra-550b-a55b
+              vision=meta/llama-3.2-11b-vision-instruct
+
+            - First non-empty, non-# line that is not model=/vision= is treated as the API key
+              (or use an explicit  key=nvapi-...  line).
+            - model= and vision= are optional; the defaults above are used if omitted.
+            - Get a free key at https://build.nvidia.com (NVIDIA NGC / integrate.api.nvidia.com).
+
+            Also required once:
+              Launcher > Options > Wi-Fi  --> save your SSID and password.
+
+            Never put the API key inside this workflow file.
           EOF_README
 
       - name: 8. Upload the firmware
