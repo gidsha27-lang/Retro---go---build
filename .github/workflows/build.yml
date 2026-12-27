@@ -783,7 +783,8 @@ jobs:
 
           # Small screens (e.g. 160x128 ST7735): stock keyboard uses key_height=20 and
           # leaves 40px under the pad. That pushes the input box off-screen and makes
-          # each key ~12px wide, so letters are unreadable.
+          # each key ~12px wide, so letters are unreadable. Also force high-contrast
+          # black/white/yellow so NES/SNES game pixels behind the menu cannot wash out text.
 
           old = (
               "void rg_gui_draw_input_screen(const char *title, const char *message, const char *input_buffer,\n"
@@ -846,6 +847,55 @@ jobs:
           assert old in s, "draw_virtual_keyboard layout block not found"
           s = s.replace(old, new, 1)
 
+          # Force full black clear on every draw for small screens (game pixels wash out navy theme)
+          old = (
+              "if (!partial_redraw)\n"
+              "    {\n"
+              "        // Draw keyboard container with same border style as dialog\n"
+              "        rg_gui_draw_rect(keyboard_x - 2, keyboard_y - 2, keyboard_width + 4, keyboard_height + 4, 2,\n"
+              "            gui.style.box_border, gui.style.box_background);\n"
+              "    }\n"
+          )
+          new = (
+              "if (!partial_redraw || (gui.screen_width < 200 || gui.screen_height < 160))\n"
+              "    {\n"
+              "        // Solid black backdrop on tiny screens so NES/SNES pixels cannot show through\n"
+              "        if (gui.screen_width < 200 || gui.screen_height < 160)\n"
+              "            rg_gui_draw_rect(0, 0, gui.screen_width, gui.screen_height, 0, C_NONE, C_BLACK);\n"
+              "        // Draw keyboard container with same border style as dialog\n"
+              "        rg_gui_draw_rect(keyboard_x - 2, keyboard_y - 2, keyboard_width + 4, keyboard_height + 4, 2,\n"
+              "            C_WHITE, C_BLACK);\n"
+              "    }\n"
+          )
+          assert old in s, "keyboard container block not found"
+          s = s.replace(old, new, 1)
+
+          # High-contrast key colors (selected = yellow bg / black text, normal = black bg / white text)
+          old = (
+              "bool is_selected = (cursor_pos == key_idx);\n"
+              "            // Use same color scheme as dialog items\n"
+              "            rg_color_t bg_color = is_selected ? gui.style.item_standard : gui.style.box_background;\n"
+              "            rg_color_t fg_color = is_selected ? gui.style.box_background : gui.style.item_standard;\n"
+              "            rg_color_t border_color = is_selected ? gui.style.item_standard : gui.style.box_border;\n"
+          )
+          new = (
+              "bool is_selected = (cursor_pos == key_idx);\n"
+              "            // High-contrast on tiny screens; theme colors on larger displays\n"
+              "            const int small_kb = (gui.screen_width < 200 || gui.screen_height < 160);\n"
+              "            rg_color_t bg_color, fg_color, border_color;\n"
+              "            if (small_kb) {\n"
+              "                bg_color = is_selected ? C_YELLOW : C_BLACK;\n"
+              "                fg_color = is_selected ? C_BLACK : C_WHITE;\n"
+              "                border_color = is_selected ? C_YELLOW : C_WHITE;\n"
+              "            } else {\n"
+              "                bg_color = is_selected ? gui.style.item_standard : gui.style.box_background;\n"
+              "                fg_color = is_selected ? gui.style.box_background : gui.style.item_standard;\n"
+              "                border_color = is_selected ? gui.style.item_standard : gui.style.box_border;\n"
+              "            }\n"
+          )
+          assert old in s, "key color block not found"
+          s = s.replace(old, new, 1)
+
           old = (
               "// Draw key with same border style as dialog\n"
               "            rg_gui_draw_rect(x + 1, y + 1, key_width - 2, key_height - 2, 1, border_color, bg_color);\n"
@@ -888,7 +938,9 @@ jobs:
               "            snprintf(text_buffer, sizeof(text_buffer), \"A type  B del  SEL=%s  START ok\", current_layout->label);\n"
               "        else\n"
               "            snprintf(text_buffer, sizeof(text_buffer), \"A=Type  B=Backspace  SELECT=%3s  START=OK  MENU/OPT=Cancel\", current_layout->label);\n"
-              "        rg_gui_draw_text(0, gui.screen_height - (small ? 11 : 15), gui.screen_width, text_buffer, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+              "        rg_gui_draw_text(0, gui.screen_height - (small ? 11 : 15), gui.screen_width, text_buffer,\n"
+              "                         small ? C_WHITE : gui.style.item_message,\n"
+              "                         small ? C_BLACK : gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
           )
           assert old in s, "instructions line not found"
           s = s.replace(old, new, 1)
@@ -903,7 +955,9 @@ jobs:
           )
           new = (
               "if (title)\n"
-              "            rg_gui_draw_text(0, small ? 1 : 10, gui.screen_width, title, gui.style.box_header, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
+              "            rg_gui_draw_text(0, small ? 1 : 10, gui.screen_width, title,\n"
+              "                             small ? C_YELLOW : gui.style.box_header,\n"
+              "                             small ? C_BLACK : gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
               "\n"
               "        // Draw message similar to dialog message (skip on tiny screens to save space)\n"
               "        if (message && !small)\n"
@@ -912,8 +966,21 @@ jobs:
           assert old in s, "title/message block not found"
           s = s.replace(old, new, 1)
 
+          # High-contrast input box on small screens
+          old = (
+              "// Draw input box with same styling as dialog\n"
+              "        rg_gui_draw_rect(keyboard_x, input_box_y, keyboard_width, input_box_height, 2, gui.style.box_border, C_WHITE);\n"
+          )
+          new = (
+              "// Draw input box with same styling as dialog (high-contrast on tiny screens)\n"
+              "        rg_gui_draw_rect(keyboard_x, input_box_y, keyboard_width, input_box_height, 2,\n"
+              "                         small ? C_WHITE : gui.style.box_border, C_WHITE);\n"
+          )
+          assert old in s, "input box rect not found"
+          s = s.replace(old, new, 1)
+
           p.write_text(s)
-          print("keyboard patch applied (small-screen layout)")
+          print("keyboard patch applied (small-screen + high-contrast)")
           EOF_KEYBOARD
           cat > /tmp/patches/rg_cheats.c <<'EOF_CHEATS_C'
           // Cheat codes. Added by the ESP32-S3 + ST7735 patch.
@@ -921,6 +988,8 @@ jobs:
           //   Game Boy / Game Boy Color : GameShark codes, 8 digits, like 01FF2DD0 (only codes starting with 01)
           //   NES                       : RAM codes AAAA:VV, like 075A:09 (not Game Genie letters)
           //   SNES                      : Pro Action Replay codes, 8 digits, like 7E0DBE05
+          //   SMS / GG / Coleco         : RAM codes AAAA:VV, like C010:09
+          //   Genesis / Mega Drive     : RAM codes FFxxxx:VV or xxxx:VV
           #include "rg_system.h"
           #include <stdio.h>
           #include <stdlib.h>
@@ -930,7 +999,7 @@ jobs:
           #define CHEAT_MAX  24
           #define CHEAT_DIR  RG_BASE_PATH "/cheats"
 
-          enum { KIND_NONE = 0, KIND_GB, KIND_NES, KIND_SNES };
+          enum { KIND_NONE = 0, KIND_GB, KIND_NES, KIND_SNES, KIND_SMS, KIND_GEN, KIND_PCE, KIND_LYNX, KIND_MSX };
 
           typedef struct
           {
@@ -969,8 +1038,18 @@ jobs:
                   return "NES: RAM code AAAA:VV, like 075A:09. Game Genie letter codes do not work.";
               case KIND_SNES:
                   return "SNES: Pro Action Replay code, 8 digits, like 7E0DBE05. Only RAM codes (7E or 7F) work.";
+              case KIND_SMS:
+                  return "SMS/GG: RAM code AAAA:VV, like C010:09 (system RAM C000-DFFF).";
+              case KIND_GEN:
+                  return "Genesis: RAM code FFxxxx:VV or xxxx:VV, like FF0010:09 (64K system RAM).";
+              case KIND_PCE:
+                  return "PC Engine: RAM code AAAA:VV, like F010:09 (work RAM F000-FFFF).";
+              case KIND_LYNX:
+                  return "Lynx: RAM code AAAA:VV, like 0001:09 (64K address space).";
+              case KIND_MSX:
+                  return "MSX: RAM code AAAA:VV, like C000:09 (mapped Z80 address).";
               default:
-                  return "Cheats work for Game Boy, Game Boy Color, NES and SNES games.";
+                  return "Cheats work on GB, NES, SNES, SMS/GG/Coleco, Genesis, PCE, Lynx, MSX. Not DOOM or Game & Watch.";
               }
           }
 
@@ -1026,6 +1105,65 @@ jobs:
                   snprintf(norm, norm_size, "%06X%02X", *addr, *value);
                   return NULL;
               }
+              if (kind == KIND_SMS)
+              {
+                  if (n != 6)
+                      return "SMS/GG codes look like AAAA:VV (6 digits).";
+                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
+                  *value = d[4] * 16 + d[5];
+                  if (!((*addr >= 0xC000 && *addr <= 0xDFFF) || *addr < 0x2000))
+                      return "Only SMS/GG RAM (C000-DFFF) is supported.";
+                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
+                  return NULL;
+              }
+              if (kind == KIND_GEN)
+              {
+                  if (n == 8)
+                  {
+                      *addr = 0;
+                      for (int i = 0; i < 6; ++i)
+                          *addr = *addr * 16 + d[i];
+                      *value = d[6] * 16 + d[7];
+                      if (*addr >= 0xFF0000)
+                          *addr &= 0xFFFF;
+                      else if (*addr > 0xFFFF)
+                          return "Genesis RAM codes use FFxxxx:VV or xxxx:VV.";
+                  }
+                  else if (n == 6)
+                  {
+                      *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
+                      *value = d[4] * 16 + d[5];
+                  }
+                  else
+                      return "Genesis codes look like FFxxxx:VV or xxxx:VV.";
+                  if (*addr < 0 || *addr > 0xFFFF)
+                      return "Genesis RAM is only 64KB (0000-FFFF).";
+                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
+                  return NULL;
+              }
+              if (kind == KIND_PCE)
+              {
+                  if (n != 6)
+                      return "PC Engine codes look like AAAA:VV (6 digits).";
+                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
+                  *value = d[4] * 16 + d[5];
+                  // Work RAM is 8KB at F000-FFFF (also accept 0000-1FFF offset)
+                  if (!((*addr >= 0xF000 && *addr <= 0xFFFF) || *addr < 0x2000))
+                      return "Only PCE work RAM (F000-FFFF) is supported.";
+                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
+                  return NULL;
+              }
+              if (kind == KIND_LYNX || kind == KIND_MSX)
+              {
+                  if (n != 6)
+                      return "Codes look like AAAA:VV (6 digits).";
+                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
+                  *value = d[4] * 16 + d[5];
+                  if (*addr < 0 || *addr > 0xFFFF)
+                      return "Address must be 0000-FFFF.";
+                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
+                  return NULL;
+              }
               return "Cheats are not available for this console.";
           }
 
@@ -1035,15 +1173,42 @@ jobs:
               const rg_app_t *app = rg_system_get_app();
               if (!app || app->isLauncher || !app->romPath || !app->romPath[0])
                   return KIND_NONE;
+              const char *ns = app->configNs ? app->configNs : "";
+              if (strcasecmp(ns, "gb") == 0 || strcasecmp(ns, "gbc") == 0)
+                  return KIND_GB;
+              if (strcasecmp(ns, "nes") == 0)
+                  return KIND_NES;
+              if (strcasecmp(ns, "snes") == 0)
+                  return KIND_SNES;
+              if (strcasecmp(ns, "sms") == 0 || strcasecmp(ns, "gg") == 0 || strcasecmp(ns, "col") == 0)
+                  return KIND_SMS;
+              if (strcasecmp(ns, "md") == 0)
+                  return KIND_GEN;
+              if (strcasecmp(ns, "pce") == 0)
+                  return KIND_PCE;
+              if (strcasecmp(ns, "lnx") == 0)
+                  return KIND_LYNX;
+              if (strcasecmp(ns, "msx") == 0)
+                  return KIND_MSX;
               const char *ext = rg_extension(app->romPath);
               if (!ext)
                   return KIND_NONE;
               if (strcasecmp(ext, "gb") == 0 || strcasecmp(ext, "gbc") == 0)
                   return KIND_GB;
-              if (strcasecmp(ext, "nes") == 0)
+              if (strcasecmp(ext, "nes") == 0 || strcasecmp(ext, "fds") == 0 || strcasecmp(ext, "fc") == 0)
                   return KIND_NES;
               if (strcasecmp(ext, "sfc") == 0 || strcasecmp(ext, "smc") == 0)
                   return KIND_SNES;
+              if (strcasecmp(ext, "sms") == 0 || strcasecmp(ext, "gg") == 0 || strcasecmp(ext, "sg") == 0 || strcasecmp(ext, "col") == 0)
+                  return KIND_SMS;
+              if (strcasecmp(ext, "md") == 0 || strcasecmp(ext, "gen") == 0 || strcasecmp(ext, "smd") == 0)
+                  return KIND_GEN;
+              if (strcasecmp(ext, "pce") == 0 || strcasecmp(ext, "sgx") == 0)
+                  return KIND_PCE;
+              if (strcasecmp(ext, "lnx") == 0)
+                  return KIND_LYNX;
+              if (strcasecmp(ext, "mx1") == 0 || strcasecmp(ext, "mx2") == 0 || strcasecmp(ext, "rom") == 0 || strcasecmp(ext, "dsk") == 0 || strcasecmp(ext, "cas") == 0)
+                  return KIND_MSX;
               return KIND_NONE;
           }
 
@@ -1322,6 +1487,171 @@ jobs:
           src = src.replace(marker,
               "static int cheat_mem_write(int addr, int value)\n{\n    if (addr >= 0x7E0000 && addr < 0x7E0000 + 0x20000 && Memory.RAM)\n        Memory.RAM[addr - 0x7E0000] = (uint8_t)value;\n    return value;\n}\n\n" + marker, 1)
           Path(CORE + "main/main_snes.c").write_text(src)
+
+          # SMS / Game Gear / Coleco (smsplus)
+          src = Path(CORE + "main/main_sms.c").read_text()
+          marker = "void sms_main(void)\n{"
+          assert src.count(marker) == 1 and src.count("    const rg_handlers_t handlers = {\n") == 1
+          src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
+          src = src.replace(marker,
+              "static int cheat_mem_write(int addr, int value)\n{\n"
+              "    // System RAM is 8KB at C000-DFFF (mirrored); sms.wram holds it\n"
+              "    if (sms.wram)\n"
+              "        sms.wram[addr & 0x1FFF] = (uint8)value;\n"
+              "    return value;\n"
+              "}\n\n" + marker, 1)
+          if '#include <smsplus.h>' in src and 'sms.h' not in src.split('sms_main')[0]:
+              src = src.replace('#include <smsplus.h>\n', '#include <smsplus.h>\n#include <sms.h>\n', 1)
+          Path(CORE + "main/main_sms.c").write_text(src)
+
+          # Genesis / Mega Drive (gwenesis) — separate app binary
+          gen_main = Path("gwenesis/main/main.c")
+          if gen_main.exists():
+              src = gen_main.read_text()
+              marker = None
+              for cand in ("void app_main(void)\n{", "void gwenesis_main(void)\n{", "void md_main(void)\n{"):
+                  if src.count(cand) == 1:
+                      marker = cand
+                      break
+              # Find handlers block near the end of init
+              if "    const rg_handlers_t handlers = {\n" in src and ".memWrite" not in src:
+                  src = src.replace("    const rg_handlers_t handlers = {\n",
+                                   "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
+                  # Insert cheat_mem_write before first function that defines handlers usage — before the handlers const
+                  insert_at = src.find("    const rg_handlers_t handlers = {\n")
+                  # find a good place: start of file after includes, or before handlers
+                  # Walk back to previous blank line function boundary
+                  fn = src.rfind("\n}", 0, insert_at)
+                  # simpler: inject just before the handlers line
+                  hook = (
+                      "static int cheat_mem_write(int addr, int value)\n"
+                      "{\n"
+                      "    extern unsigned char M68K_RAM[0x10000];\n"
+                      "    if (addr >= 0 && addr < 0x10000)\n"
+                      "        M68K_RAM[addr] = (unsigned char)value;\n"
+                      "    return value;\n"
+                      "}\n\n"
+                  )
+                  # place before "    const rg_handlers_t handlers"
+                  # but need file-scope — find the line and put before the function containing it
+                  # Search for "app = rg_system" function start
+                  app_init = src.find("    const rg_handlers_t handlers = {\n")
+                  # go back to previous \nvoid or \nint at column 0
+                  i = app_init
+                  while i > 0:
+                      if src[i] == '\n' and (src[i+1:i+5] == 'void' or src.startswith('\nint', i+1)):
+                          break
+                      i -= 1
+                  if i <= 0:
+                      i = app_init
+                  else:
+                      i = i + 1
+                  src = src[:i] + hook + src[i:]
+                  gen_main.write_text(src)
+                  print("gwenesis cheat hook applied")
+              else:
+                  print("gwenesis handlers already patched or not found")
+          else:
+              print("gwenesis/main/main.c not present in this tree")
+
+
+          # PC Engine (pce-go)
+          src = Path(CORE + "main/main_pce.c").read_text()
+          marker = "void pce_main(void)\n{"
+          if marker in src and ".memWrite" not in src:
+              src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
+              src = src.replace(marker,
+                  "static int cheat_mem_write(int addr, int value)\n"
+                  "{\n"
+                  "    if (PCE.RAM) {\n"
+                  "        int off = (addr >= 0xF000) ? (addr & 0x1FFF) : (addr & 0x1FFF);\n"
+                  "        PCE.RAM[off] = (uint8_t)value;\n"
+                  "    }\n"
+                  "    return value;\n"
+                  "}\n\n" + marker, 1)
+              if '#include <pce.h>' not in src and '#include <pce-go.h>' in src:
+                  src = src.replace('#include <pce-go.h>\n', '#include <pce-go.h>\n#include <pce.h>\n', 1)
+              Path(CORE + "main/main_pce.c").write_text(src)
+              print("pce cheat hook applied")
+          else:
+              print("pce cheat hook skipped")
+
+          # Atari Lynx (handy) — C++ main
+          lynx_path = Path(CORE + "main/main_lynx.cpp")
+          if lynx_path.exists():
+              src = lynx_path.read_text()
+              if ".memWrite" not in src and "const rg_handlers_t handlers" in src:
+                  src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
+                  # Insert before lynx_main or first handlers usage
+                  for cand in ("void lynx_main(void)\n{", "extern \"C\" void lynx_main(void)\n{", "void lynx_main()\n{"):
+                      if cand in src:
+                          src = src.replace(cand,
+                              "static int cheat_mem_write(int addr, int value)\n"
+                              "{\n"
+                              "    if (lynx)\n"
+                              "        lynx->Poke_CPU((unsigned long)addr, (unsigned char)value);\n"
+                              "    return value;\n"
+                              "}\n\n" + cand, 1)
+                          break
+                  else:
+                      # inject before handlers const at file scope-ish
+                      insert_at = src.find("    const rg_handlers_t handlers = {\n")
+                      hook = (
+                          "static int cheat_mem_write(int addr, int value)\n"
+                          "{\n"
+                          "    if (lynx)\n"
+                          "        lynx->Poke_CPU((unsigned long)addr, (unsigned char)value);\n"
+                          "    return value;\n"
+                          "}\n\n"
+                      )
+                      # find enclosing function start
+                      i = insert_at
+                      while i > 0 and not (src[i] == '\n' and src[i+1:i+5] in ('void', 'exte', 'stat')):
+                          i -= 1
+                      if i > 0:
+                          i += 1
+                      src = src[:i] + hook + src[i:]
+                  lynx_path.write_text(src)
+                  print("lynx cheat hook applied")
+              else:
+                  print("lynx cheat hook skipped")
+          else:
+              print("main_lynx.cpp missing")
+
+          # MSX (fmsx) — separate app
+          msx_main = Path("fmsx/main/main.c")
+          if msx_main.exists():
+              src = msx_main.read_text()
+              if ".memWrite" not in src and "const rg_handlers_t handlers" in src:
+                  src = src.replace("    const rg_handlers_t handlers = {\n",
+                                   "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
+                  insert_at = src.find("    const rg_handlers_t handlers = {\n")
+                  hook = (
+                      "static int cheat_mem_write(int addr, int value)\n"
+                      "{\n"
+                      "    /* fMSX: write through Z80 memory map */\n"
+                      "    extern void WrZ80(unsigned short Addr, unsigned char Value);\n"
+                      "    WrZ80((unsigned short)addr, (unsigned char)value);\n"
+                      "    return value;\n"
+                      "}\n\n"
+                  )
+                  i = insert_at
+                  while i > 0:
+                      if src[i] == '\n' and (src[i+1:i+5] == 'void' or src[i+1:i+5] == 'stat' or src[i+1:i+4] == 'int'):
+                          break
+                      i -= 1
+                  if i > 0:
+                      i += 1
+                  else:
+                      i = insert_at
+                  src = src[:i] + hook + src[i:]
+                  msx_main.write_text(src)
+                  print("msx cheat hook applied")
+              else:
+                  print("msx cheat hook skipped")
+          else:
+              print("fmsx/main/main.c missing")
+
           print("cheats patch applied")
           EOF_CHEATS_PY
           cat > /tmp/patches/rg_ai.c <<'EOF_AI_C'
@@ -2223,6 +2553,12 @@ jobs:
             Game Boy / Color : GameShark, 8 digits, like 01FF2DD0 (only codes starting with 01)
             NES              : RAM code AAAA:VV, like 075A:09 (not Game Genie letters)
             SNES             : Pro Action Replay, 8 digits, like 7E0DBE05 (RAM codes 7E/7F)
+            SMS / GG / Coleco: RAM code AAAA:VV, like C010:09 (RAM C000-DFFF)
+            Genesis / MD     : RAM code FFxxxx:VV or xxxx:VV, like FF0010:09
+            PC Engine        : RAM code AAAA:VV, like F010:09 (work RAM F000-FFFF)
+            Lynx             : RAM code AAAA:VV, like 0001:09
+            MSX              : RAM code AAAA:VV, like C000:09
+            (Not supported: DOOM, Game & Watch)
             Codes are saved under /sd/retro-go/cheats/<romname>.cht
 
           AI HELPER SETUP (what must be on the SD card)
