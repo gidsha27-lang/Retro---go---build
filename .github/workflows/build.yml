@@ -1,32 +1,56 @@
+# Retro-Go for an ESP32-S3 N16R8 board + 1.8" ST7735 + microSD + 8 buttons.
+#
+# HOW TO USE (phone is enough): Actions > this workflow > Run workflow > Run workflow.
+# When it shows a green tick, open the run, download the artifact "retro-go-firmware",
+# unzip it and flash the .bin at address 0x0.
+#
+# The build tries every ticked feature first. If a part fails to compile it automatically falls back to
+# a smaller build (see the "Built variant" note on the run page), so you always get a working image.
+
 name: build-retro-go
+
 on:
   workflow_dispatch:
     inputs:
-      with_ai:
-        description: "Add the in-game AI helper (untick this if the build fails)"
-        type: boolean
-        default: true
       with_cheats:
-        description: "Add the in-game Cheats menu (untick this if the build fails)"
+        description: "Add the cheat code menu (game menu > Cheats)"
         type: boolean
         default: true
+      with_ai:
+        description: "Add the in-game AI helper (needs Wi-Fi and an API key)"
+        type: boolean
+        default: true
+
+env:
+  RETRO_GO_COMMIT: 4ced120669750ca7228fd0414211430c1d923166
+  WITH_CHEATS: ${{ inputs.with_cheats }}
+  WITH_AI: ${{ inputs.with_ai }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build:
     runs-on: ubuntu-latest
     container: espressif/idf:release-v4.4
+    timeout-minutes: 120
     steps:
-      - name: Get Retro-Go source (pinned version)
+      - name: 1. Get Retro-Go (pinned version)
         run: |
           git config --global --add safe.directory '*'
           rm -rf retro-go
-          git init retro-go
+          git init -q retro-go
           cd retro-go
           git remote add origin https://github.com/ducalex/retro-go.git
-          git fetch --depth 1 origin 4ced120669750ca7228fd0414211430c1d923166
-          git checkout FETCH_HEAD
+          for try in 1 2 3; do
+            git fetch -q --depth 1 origin "$RETRO_GO_COMMIT" && break
+            echo "fetch failed, retrying ($try/3)"
+            sleep 5
+          done
+          git checkout -q FETCH_HEAD
 
-      - name: Add ESP32-S3 + ST7735 target
+      - name: 2. Add the ESP32-S3 + ST7735 target
         run: |
           cd retro-go
           mkdir -p components/retro-go/targets/esp32-s3-st7735/docs
@@ -82,7 +106,7 @@ jobs:
           drv.write_text(dtxt.replace(slp, slp_new, 1))
           PY
           cat > components/retro-go/targets/esp32-s3-st7735/config.h <<'HEADER_EOF'
-          // Target definition: ESP32-S3 N16R8 (16MB flash, 8MB octal PSRAM) + 1.8" ST7735 (128x160) + shared microSD + 8 buttons, no sound
+          // Target definition: ESP32-S3 N16R8 (16MB flash, 8MB octal PSRAM) + 1.8" ST7735 (128x160) + shared microSD + 8 buttons
           #define RG_TARGET_NAME             "ESP32-S3-ST7735"
 
           // NOTE (N16R8): GPIO26-37 are used internally by flash/octal PSRAM, GPIO19/20 = USB, GPIO43/44 = UART0.
@@ -93,7 +117,7 @@ jobs:
           #define RG_STORAGE_SDSPI_HOST       SPI2_HOST
           #define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
 
-          // Audio: none (no speaker/buzzer). Retro-Go falls back to its silent "dummy" sink, which still paces the games at the right speed.
+          // Audio: silent. Retro-Go uses its "dummy" sink, which still paces the games at the right speed.
           #define RG_AUDIO_USE_BUZZER_PIN     0
           #define RG_AUDIO_USE_INT_DAC        0
           #define RG_AUDIO_USE_EXT_DAC        0
@@ -157,6 +181,9 @@ jobs:
               {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_A},\
           }
 
+          // Hold SELECT+START while powering on to open the recovery menu (the default is "any button", which a stray wire can trigger)
+          #define RG_RECOVERY_BTN RG_KEY_MENU
+
           // Battery: none
           // Status LED: none
 
@@ -177,15 +204,16 @@ jobs:
           #define RG_GPIO_SDSPI_CS            GPIO_NUM_47
           HEADER_EOF
 
-      - name: Sharper Game Boy text (1:1 crop instead of blurry scaling)
+      - name: 3. Install the patch scripts
         run: |
-          cd retro-go
-          cat > /tmp/crop_patch.py <<'CROP_EOF'
+          mkdir -p /tmp/patches
+          cat > /tmp/patches/crop_patch.py <<'EOF_CROP'
           from pathlib import Path
 
           p = Path("components/retro-go/rg_display.c")
           s = p.read_text()
 
+          # 1) Oversized images are cropped 1:1 around the centre instead of overflowing the screen
           old = """    // Everything works better when we use even dimensions!
               new_width &= ~1;
               new_height &= ~1;
@@ -214,6 +242,8 @@ jobs:
               new_width &= ~1;
               new_height &= ~1;
 
+              // If the image is bigger than the screen, show a sharp 1:1 crop of its centre
+              // (for example Game Boy 160x144 on a 160x128 screen loses one tile row at the top and bottom).
               const int full_width = new_width;
               const int full_height = new_height;
               int crop_x = 0, crop_y = 0;
@@ -251,6 +281,7 @@ jobs:
           assert old in s
           s = s.replace(old, new, 1)
 
+          # 2) Game Boy / Game Boy Color default to "Off" (1:1, no blur). Everything else keeps "Fit".
           old = "void rg_display_init(void)\n{"
           new = """static int default_scaling(void)
           {
@@ -269,21 +300,18 @@ jobs:
           s = s.replace(old, ".scaling = rg_settings_get_number(NS_APP, SETTING_SCALING, default_scaling()),", 1)
           p.write_text(s)
           print("crop patch applied")
-
-          CROP_EOF
-          python3 /tmp/crop_patch.py
-
-      - name: Per-game button remapping menu
-        run: |
-          cd retro-go
-          cat > /tmp/remap_patch.py <<'REMAP_EOF'
+          EOF_CROP
+          cat > /tmp/patches/remap_patch.py <<'EOF_REMAP'
           from pathlib import Path
 
+          # ---------- rg_input.h ----------
           p = Path("components/retro-go/rg_input.h")
           s = p.read_text()
           old = "bool rg_input_key_is_present(rg_key_t mask);\n"
           assert old in s
           new = old + """
+          // Per-game button remapping. Slots are: Up, Down, Left, Right, A, B, Start, Select.
+          // Pressing physical button <src> acts as button <dst> (identity = unchanged).
           #define RG_REMAP_COUNT 8
           void rg_input_set_remap(int src, int dst);
           int rg_input_get_remap(int src);
@@ -294,11 +322,13 @@ jobs:
           """
           p.write_text(s.replace(old, new, 1))
 
+          # ---------- rg_input.c ----------
           p = Path("components/retro-go/rg_input.c")
           s = p.read_text()
           old = "static void input_task(void *arg)\n{"
           assert old in s
-          new = """#define SETTING_BUTTON_MAP "ButtonMap"
+          new = """// ---- Per-game button remapping ----
+          #define SETTING_BUTTON_MAP "ButtonMap"
           static const rg_key_t remap_keys[RG_REMAP_COUNT] = {
               RG_KEY_UP, RG_KEY_DOWN, RG_KEY_LEFT, RG_KEY_RIGHT, RG_KEY_A, RG_KEY_B, RG_KEY_START, RG_KEY_SELECT,
           };
@@ -342,6 +372,7 @@ jobs:
               remap_update_active();
           }
 
+          // Menus must always see the real buttons, otherwise a bad mapping could lock you out of the menu
           void rg_input_pause_remap(bool pause)
           {
               if (pause)
@@ -388,6 +419,7 @@ jobs:
           s = s.replace(old, "            gamepad_state = apply_remap(local_gamepad_state);\n", 1)
           p.write_text(s)
 
+          # ---------- rg_system.c : load the saved mapping once the ROM path is known ----------
           p = Path("components/retro-go/rg_system.c")
           s = p.read_text()
           old = '    app.romPath = app.bootArgs ?: ""; // For whatever reason some of our code isn\'t NULL-aware, sigh..\n'
@@ -395,6 +427,7 @@ jobs:
           s = s.replace(old, old + "    rg_input_load_remap();\n", 1)
           p.write_text(s)
 
+          # ---------- rg_gui.c : menus never see remapped buttons + "Buttons" menu ----------
           p = Path("components/retro-go/rg_gui.c")
           s = p.read_text()
           old = "intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, int selected_index)\n{"
@@ -478,14 +511,8 @@ jobs:
           s = s.replace(old, old + """        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n""", 1)
           p.write_text(s)
           print("remap patch applied")
-
-          REMAP_EOF
-          python3 /tmp/remap_patch.py
-
-      - name: Extra features (screen fixes menu, turbo A/B, button test)
-        run: |
-          cd retro-go
-          cat > /tmp/features_patch.py <<'FEATURES_EOF'
+          EOF_REMAP
+          cat > /tmp/patches/features_patch.py <<'EOF_FEATURES'
           from pathlib import Path
 
           def edit(path, pairs):
@@ -498,12 +525,15 @@ jobs:
 
           RG = "components/retro-go/"
 
+          # ---------------- target config: switch the runtime screen tweaks on ----------------
           cfg = Path(RG + "targets/esp32-s3-st7735/config.h")
           cfg.write_text(cfg.read_text().rstrip("\n") + "\n\n// Runtime screen fixes menu (flip 180, RGB/BGR, invert, gamma)\n#define RG_SCREEN_PANEL_TWEAKS\n")
 
+          # ---------------- ST7735 driver: apply orientation / colour tweaks at runtime ----------------
           edit(RG + "drivers/display/ili9341.h", [(
           "static void lcd_deinit(void)\n{",
           """#ifdef RG_SCREEN_PANEL_TWEAKS
+          // Runtime panel tweaks (Options > Screen fixes). XOR 6 flips MX and MY = a 180 degree turn.
           static void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma)
           {
               const int rotation = RG_SCREEN_ROTATION ^ (flip ? 6 : 0);
@@ -526,6 +556,7 @@ jobs:
           static void lcd_deinit(void)
           {""")])
 
+          # ---------------- rg_display.c / .h ----------------
           edit(RG + "rg_display.c", [
           ("static void lcd_set_rotation(int rotation);\n",
            "static void lcd_set_rotation(int rotation);\n#ifdef RG_SCREEN_PANEL_TWEAKS\nstatic void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma);\n#endif\n"),
@@ -572,11 +603,12 @@ jobs:
           ])
           edit(RG + "rg_display.h", [(
           "void rg_display_set_custom_zoom(double factor);\n",
-          "void rg_display_set_custom_zoom(double factor);\nint rg_display_get_panel(int option);\nvoid rg_display_set_panel(int option, int value);\n")])
+          "void rg_display_set_custom_zoom(double factor);\n// Runtime panel tweaks: 0 = flip 180, 1 = RGB/BGR, 2 = invert colours, 3 = alternative gamma\nint rg_display_get_panel(int option);\nvoid rg_display_set_panel(int option, int value);\n")])
 
+          # ---------------- rg_input: turbo A / B ----------------
           edit(RG + "rg_input.h", [(
           "void rg_input_load_remap(void);\n",
-          "void rg_input_load_remap(void);\nvoid rg_input_set_turbo(rg_key_t key, bool enabled);\nbool rg_input_get_turbo(rg_key_t key);\n")])
+          "void rg_input_load_remap(void);\n// Turbo (rapid fire) while a key is held; saved per game\nvoid rg_input_set_turbo(rg_key_t key, bool enabled);\nbool rg_input_get_turbo(rg_key_t key);\n")])
           edit(RG + "rg_input.c", [
           ("static volatile int remap_paused = 0;\n",
            "static volatile int remap_paused = 0;\nstatic volatile uint32_t turbo_keys = 0;\n"),
@@ -606,6 +638,7 @@ jobs:
                   return state;
               state = apply_remap_keys(state);
               uint32_t turbo = turbo_keys;
+              // While a turbo key is held it is released and pressed again about 12 times per second
               if (turbo && (state & turbo) && ((rg_system_timer() / 40000) & 1))
                   state &= ~turbo;
               return state;
@@ -615,6 +648,7 @@ jobs:
           {"""),
           ])
 
+          # ---------------- rg_gui.c : menus ----------------
           edit(RG + "rg_gui.c", [
           ("static void button_remap_save(void)\n{",
           """static void turbo_save(void)
@@ -740,236 +774,417 @@ jobs:
            "        {0, _(\"Language\"),      \"-\", RG_DIALOG_FLAG_NORMAL, &language_cb},\n        #ifdef RG_SCREEN_PANEL_TWEAKS\n        {0, _(\"Screen fixes\"),  NULL, RG_DIALOG_FLAG_NORMAL, &panel_fix_cb},\n        #endif\n"),
           ])
           print("features patch applied")
-
-          FEATURES_EOF
-          python3 /tmp/features_patch.py
-
-      - name: In-game cheat codes menu (SD list + per-game toggles)
-        if: ${{ inputs.with_cheats }}
-        run: |
-          cd retro-go
-          cat > components/retro-go/rg_cheats.c <<'RGCHEATS_EOF'
+          EOF_FEATURES
+          cat > /tmp/patches/rg_cheats.c <<'EOF_CHEATS_C'
+          // Cheat codes. Added by the ESP32-S3 + ST7735 patch.
+          // Game menu > Cheats: add codes with the on-screen keyboard, switch each one On/Off. They are saved per game.
+          //   Game Boy / Game Boy Color : GameShark codes, 8 digits, like 01FF2DD0 (only codes starting with 01)
+          //   NES                       : RAM codes AAAA:VV, like 075A:09 (not Game Genie letters)
+          //   SNES                      : Pro Action Replay codes, 8 digits, like 7E0DBE05
           #include "rg_system.h"
-          #include <ctype.h>
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <strings.h>
 
-          #define CHEATS_FILE    RG_BASE_PATH "/cheats.txt"
-          #define CHEATS_MAX     16
-          #define CHEATS_SETTING "CheatMask"
+          #define CHEAT_MAX  24
+          #define CHEAT_DIR  RG_BASE_PATH "/cheats"
+
+          enum { KIND_NONE = 0, KIND_GB, KIND_NES, KIND_SNES };
 
           typedef struct
           {
-              char name[28];
-              uint32_t addr;
-              uint8_t value;
+              char code[20];
+              char name[22];
+              int addr;
+              int value;
               bool enabled;
-          } rg_cheat_entry_t;
+          } cheat_t;
 
-          static rg_cheat_entry_t cheats[CHEATS_MAX];
+          static cheat_t cheats[CHEAT_MAX];
           static int cheat_count = 0;
-          static bool cheats_loaded = false;
+          static int cheat_active = 0;
+          static int cheat_kind = KIND_NONE;
+          static bool cheat_loaded = false;
 
-          __attribute__((weak)) bool rg_cheat_poke(uint32_t addr, uint8_t value)
+          // ---------------------------------------------------------------- code parsing
+          static int hex_value(char c)
           {
-              (void)addr;
-              (void)value;
-              return false;
+              if (c >= '0' && c <= '9')
+                  return c - '0';
+              if (c >= 'a' && c <= 'f')
+                  return c - 'a' + 10;
+              if (c >= 'A' && c <= 'F')
+                  return c - 'A' + 10;
+              return -1;
           }
 
-          static bool contains_ci(const char *haystack, const char *needle)
+          static const char *cheat_format_help(int kind)
           {
-              if (!haystack || !needle || !*needle)
-                  return false;
-              size_t nlen = strlen(needle);
-              for (const char *p = haystack; *p; ++p)
+              switch (kind)
               {
-                  size_t i = 0;
-                  while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
-                      i++;
-                  if (i == nlen)
-                      return true;
+              case KIND_GB:
+                  return "Game Boy: GameShark code, 8 digits, like 01FF2DD0. Only codes that start with 01 work.";
+              case KIND_NES:
+                  return "NES: RAM code AAAA:VV, like 075A:09. Game Genie letter codes do not work.";
+              case KIND_SNES:
+                  return "SNES: Pro Action Replay code, 8 digits, like 7E0DBE05. Only RAM codes (7E or 7F) work.";
+              default:
+                  return "Cheats work for Game Boy, Game Boy Color, NES and SNES games.";
               }
-              return false;
           }
 
-          static void cheats_save_mask(void)
+          // Returns NULL when the code is fine, otherwise a short error text.
+          static const char *cheat_parse(const char *text, int kind, int *addr, int *value, char *norm, size_t norm_size)
           {
-              uint32_t mask = 0;
-              for (int i = 0; i < cheat_count && i < 32; ++i)
+              int d[16], n = 0;
+              for (const char *p = text; *p; ++p)
               {
-                  if (cheats[i].enabled)
-                      mask |= (1u << i);
+                  if (*p == ' ' || *p == '-' || *p == ':' || *p == '.' || *p == ',')
+                      continue;
+                  int v = hex_value(*p);
+                  if (v < 0)
+                      return "That code has letters or symbols that are not hex digits (0-9, A-F).";
+                  if (n >= 16)
+                      return "That code is too long.";
+                  d[n++] = v;
               }
-              if (mask)
-                  rg_settings_set_number(NS_FILE, CHEATS_SETTING, (int)mask);
-              else
-                  rg_settings_delete(NS_FILE, CHEATS_SETTING);
+              if (kind == KIND_GB)
+              {
+                  if (n != 8)
+                      return "Game Boy codes need exactly 8 digits.";
+                  if (d[0] != 0 || d[1] != 1)
+                      return "Only GameShark codes that start with 01 are supported.";
+                  *value = d[2] * 16 + d[3];
+                  *addr = (d[6] * 16 + d[7]) * 256 + d[4] * 16 + d[5];
+                  if (*addr < 0x8000)
+                      return "That code changes the game ROM, which is not supported.";
+                  snprintf(norm, norm_size, "01%02X%02X%02X", *value, *addr & 0xFF, *addr >> 8);
+                  return NULL;
+              }
+              if (kind == KIND_NES)
+              {
+                  if (n != 6)
+                      return "NES codes look like AAAA:VV (6 digits).";
+                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
+                  *value = d[4] * 16 + d[5];
+                  if (!(*addr < 0x0800 || (*addr >= 0x6000 && *addr < 0x8000)))
+                      return "Only NES RAM addresses (0000-07FF or 6000-7FFF) are supported.";
+                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
+                  return NULL;
+              }
+              if (kind == KIND_SNES)
+              {
+                  if (n != 8)
+                      return "SNES codes need exactly 8 digits.";
+                  *addr = 0;
+                  for (int i = 0; i < 6; ++i)
+                      *addr = *addr * 16 + d[i];
+                  *value = d[6] * 16 + d[7];
+                  if (*addr < 0x7E0000 || *addr > 0x7FFFFF)
+                      return "Only SNES RAM codes (starting with 7E or 7F) are supported.";
+                  snprintf(norm, norm_size, "%06X%02X", *addr, *value);
+                  return NULL;
+              }
+              return "Cheats are not available for this console.";
           }
 
-          static void cheats_load(void)
+          // ---------------------------------------------------------------- storage
+          static int cheat_kind_for_rom(void)
           {
-              memset(cheats, 0, sizeof(cheats));
-              cheat_count = 0;
-              cheats_loaded = true;
-
               const rg_app_t *app = rg_system_get_app();
-              const char *rom_base = (app && app->romPath && app->romPath[0]) ? rg_basename(app->romPath) : "";
-              uint32_t saved_mask = (uint32_t)rg_settings_get_number(NS_FILE, CHEATS_SETTING, 0);
+              if (!app || app->isLauncher || !app->romPath || !app->romPath[0])
+                  return KIND_NONE;
+              const char *ext = rg_extension(app->romPath);
+              if (!ext)
+                  return KIND_NONE;
+              if (strcasecmp(ext, "gb") == 0 || strcasecmp(ext, "gbc") == 0)
+                  return KIND_GB;
+              if (strcasecmp(ext, "nes") == 0)
+                  return KIND_NES;
+              if (strcasecmp(ext, "sfc") == 0 || strcasecmp(ext, "smc") == 0)
+                  return KIND_SNES;
+              return KIND_NONE;
+          }
 
-              FILE *fp = fopen(CHEATS_FILE, "rb");
+          static bool cheat_file_path(char *out, size_t size)
+          {
+              const rg_app_t *app = rg_system_get_app();
+              if (!app || !app->romPath || !app->romPath[0])
+                  return false;
+              snprintf(out, size, "%s/%s.cht", CHEAT_DIR, rg_basename(app->romPath));
+              return true;
+          }
+
+          static void cheat_recount(void)
+          {
+              cheat_active = 0;
+              for (int i = 0; i < cheat_count; ++i)
+                  cheat_active += cheats[i].enabled ? 1 : 0;
+          }
+
+          static void cheat_save(void)
+          {
+              char path[RG_PATH_MAX];
+              if (!cheat_file_path(path, sizeof(path)))
+                  return;
+              rg_storage_mkdir(CHEAT_DIR);
+              if (cheat_count == 0)
+              {
+                  remove(path);
+                  return;
+              }
+              FILE *fp = fopen(path, "wb");
               if (!fp)
                   return;
-
-              char line[160];
-              while (fgets(line, sizeof(line), fp) && cheat_count < CHEATS_MAX)
-              {
-                  size_t n = strlen(line);
-                  while (n && (line[n - 1] == '\r' || line[n - 1] == '\n' || line[n - 1] == ' '))
-                      line[--n] = 0;
-                  if (!n || line[0] == '#')
-                      continue;
-
-                  char *scope = line;
-                  char *p1 = strchr(scope, '|');
-                  if (!p1)
-                      continue;
-                  *p1++ = 0;
-
-                  char *p2 = strchr(p1, '|');
-                  if (!p2)
-                      continue;
-                  *p2++ = 0;
-
-                  if (strcmp(scope, "*") != 0 && (!rom_base[0] || !contains_ci(rom_base, scope)))
-                      continue;
-
-                  unsigned int addr = 0, val = 0;
-                  if (sscanf(p2, "%x:%x", &addr, &val) != 2)
-                      continue;
-
-                  rg_cheat_entry_t *c = &cheats[cheat_count];
-                  snprintf(c->name, sizeof(c->name), "%s", p1);
-                  c->addr = (uint32_t)addr;
-                  c->value = (uint8_t)(val & 0xFF);
-                  c->enabled = ((saved_mask >> cheat_count) & 1u) != 0;
-                  cheat_count++;
-              }
+              for (int i = 0; i < cheat_count; ++i)
+                  fprintf(fp, "%d,%s,%s\n", cheats[i].enabled ? 1 : 0, cheats[i].code, cheats[i].name);
               fclose(fp);
           }
 
-          static void cheats_apply_enabled(void)
+          static void cheat_load(void)
           {
-              int applied = 0;
-              bool any_on = false;
+              cheat_loaded = true;
+              cheat_count = 0;
+              cheat_active = 0;
+              cheat_kind = cheat_kind_for_rom();
+              if (cheat_kind == KIND_NONE)
+                  return;
+              char path[RG_PATH_MAX];
+              if (!cheat_file_path(path, sizeof(path)))
+                  return;
+              FILE *fp = fopen(path, "rb");
+              if (!fp)
+                  return;
+              char line[96];
+              while (cheat_count < CHEAT_MAX && fgets(line, sizeof(line), fp))
+              {
+                  size_t n = strlen(line);
+                  while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+                      line[--n] = 0;
+                  char *first = strchr(line, ',');
+                  if (!first)
+                      continue;
+                  char *second = strchr(first + 1, ',');
+                  if (!second)
+                      continue;
+                  *first = 0;
+                  *second = 0;
+                  cheat_t *c = &cheats[cheat_count];
+                  memset(c, 0, sizeof(*c));
+                  char norm[20];
+                  if (cheat_parse(first + 1, cheat_kind, &c->addr, &c->value, norm, sizeof(norm)) != NULL)
+                      continue;
+                  snprintf(c->code, sizeof(c->code), "%s", norm);
+                  snprintf(c->name, sizeof(c->name), "%s", second + 1);
+                  c->enabled = (line[0] == '1');
+                  cheat_count++;
+              }
+              fclose(fp);
+              cheat_recount();
+          }
+
+          // ---------------------------------------------------------------- per frame
+          void rg_cheats_tick(void)
+          {
+              if (!cheat_loaded)
+                  cheat_load();
+              if (cheat_active == 0)
+                  return;
+              const rg_app_t *app = rg_system_get_app();
+              if (!app || !app->handlers.memWrite)
+                  return;
               for (int i = 0; i < cheat_count; ++i)
               {
                   if (cheats[i].enabled)
-                  {
-                      any_on = true;
-                      if (rg_cheat_poke(cheats[i].addr, cheats[i].value))
-                          applied++;
-                  }
+                      app->handlers.memWrite(cheats[i].addr, cheats[i].value);
               }
-              if (any_on && applied == 0)
-                  rg_gui_alert("Cheats", "Saved state updated. No live RAM hook in this core.");
           }
 
-          static rg_gui_event_t cheat_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          // ---------------------------------------------------------------- menu
+          static rg_gui_event_t cheat_toggle_cb(rg_gui_option_t *option, rg_gui_event_t event)
           {
-              int idx = (int)option->arg;
-              if (idx < 0 || idx >= cheat_count)
+              int i = (int)option->arg;
+              if (i < 0 || i >= cheat_count)
                   return RG_DIALOG_VOID;
               if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT || event == RG_DIALOG_ENTER)
               {
-                  cheats[idx].enabled = !cheats[idx].enabled;
-                  cheats_save_mask();
-                  cheats_apply_enabled();
+                  cheats[i].enabled = !cheats[i].enabled;
+                  cheat_recount();
+                  cheat_save();
               }
-              snprintf(option->value, sizeof(option->value), "%s", cheats[idx].enabled ? "On" : "Off");
+              strcpy(option->value, cheats[i].enabled ? "On" : "Off");
               return RG_DIALOG_VOID;
           }
 
-          static rg_gui_event_t cheat_disable_all_cb(rg_gui_option_t *option, rg_gui_event_t event)
+          static void cheat_add(void)
           {
-              (void)option;
-              if (event == RG_DIALOG_ENTER)
+              if (cheat_count >= CHEAT_MAX)
               {
-                  for (int i = 0; i < cheat_count; ++i)
-                      cheats[i].enabled = false;
-                  cheats_save_mask();
-                  return RG_DIALOG_REDRAW;
+                  rg_gui_alert("Cheats", "The list is full. Delete a cheat first.");
+                  return;
               }
-              return RG_DIALOG_VOID;
+              char *typed = rg_gui_input_str("Cheat code", cheat_format_help(cheat_kind), "");
+              if (!typed || !typed[0])
+              {
+                  free(typed);
+                  return;
+              }
+              cheat_t c;
+              memset(&c, 0, sizeof(c));
+              char norm[20];
+              const char *error = cheat_parse(typed, cheat_kind, &c.addr, &c.value, norm, sizeof(norm));
+              free(typed);
+              if (error)
+              {
+                  rg_gui_alert("Bad code", error);
+                  return;
+              }
+              snprintf(c.code, sizeof(c.code), "%s", norm);
+              char *name = rg_gui_input_str("Cheat name", "Name (you can leave it empty):", "");
+              if (name && name[0])
+              {
+                  // keep the file format simple: no commas or line breaks in names
+                  for (char *p = name; *p; ++p)
+                      if (*p == ',' || *p == '\n' || *p == '\r')
+                          *p = ' ';
+                  snprintf(c.name, sizeof(c.name), "%s", name);
+              }
+              else
+                  snprintf(c.name, sizeof(c.name), "Cheat %d", cheat_count + 1);
+              free(name);
+              c.enabled = true;
+              cheats[cheat_count++] = c;
+              cheat_recount();
+              cheat_save();
+          }
+
+          static void cheat_delete(void)
+          {
+              rg_gui_option_t options[CHEAT_MAX + 1];
+              int n = 0;
+              for (int i = 0; i < cheat_count; ++i)
+                  options[n++] = (rg_gui_option_t){i + 1, cheats[i].name, cheats[i].code, RG_DIALOG_FLAG_NORMAL, NULL};
+              options[n++] = (rg_gui_option_t)RG_DIALOG_END;
+              int sel = (int)rg_gui_dialog("Delete which cheat?", options, 0);
+              if (sel < 1 || sel > cheat_count)
+                  return;
+              int i = sel - 1;
+              if (!rg_gui_confirm("Delete cheat", cheats[i].name, false))
+                  return;
+              for (int j = i; j < cheat_count - 1; ++j)
+                  cheats[j] = cheats[j + 1];
+              cheat_count--;
+              cheat_recount();
+              cheat_save();
           }
 
           void rg_cheats_menu(void)
           {
-              if (!cheats_loaded)
-                  cheats_load();
+              if (!cheat_loaded)
+                  cheat_load();
+              if (cheat_kind == KIND_NONE)
+              {
+                  rg_gui_alert("Cheats", cheat_format_help(KIND_NONE));
+                  return;
+              }
+              while (true)
+              {
+                  rg_gui_option_t options[CHEAT_MAX + 6];
+                  int n = 0;
+                  for (int i = 0; i < cheat_count; ++i)
+                      options[n++] = (rg_gui_option_t){i, cheats[i].name, "-", RG_DIALOG_FLAG_NORMAL, &cheat_toggle_cb};
+                  if (cheat_count)
+                      options[n++] = (rg_gui_option_t)RG_DIALOG_SEPARATOR;
+                  options[n++] = (rg_gui_option_t){1000, "Add cheat", NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+                  if (cheat_count)
+                      options[n++] = (rg_gui_option_t){1001, "Delete cheat", NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+                  options[n++] = (rg_gui_option_t){1002, "Code help", NULL, RG_DIALOG_FLAG_NORMAL, NULL};
+                  options[n++] = (rg_gui_option_t)RG_DIALOG_END;
 
-              rg_gui_option_t opts[CHEATS_MAX + 4];
-              int n = 0;
-              for (int i = 0; i < cheat_count; ++i)
-              {
-                  opts[n++] = (rg_gui_option_t){
-                      (intptr_t)i,
-                      cheats[i].name,
-                      cheats[i].enabled ? "On" : "Off",
-                      RG_DIALOG_FLAG_NORMAL,
-                      &cheat_opt_cb,
-                  };
+                  int sel = (int)rg_gui_dialog("Cheats", options, 0);
+                  if (sel == 1000)
+                      cheat_add();
+                  else if (sel == 1001)
+                      cheat_delete();
+                  else if (sel == 1002)
+                      rg_gui_alert("Code help", cheat_format_help(cheat_kind));
+                  else if (sel == RG_DIALOG_CANCELLED)
+                      break;
+                  // a toggle row closes nothing: the dialog only returns for the rows above
               }
-              if (cheat_count > 0)
-              {
-                  opts[n++] = RG_DIALOG_SEPARATOR;
-                  opts[n++] = (rg_gui_option_t){0, _("Disable all"), NULL, RG_DIALOG_FLAG_NORMAL, &cheat_disable_all_cb};
-              }
-              if (n == 0)
-              {
-                  opts[n++] = (rg_gui_option_t){0, _("No cheats in cheats.txt"), NULL, RG_DIALOG_FLAG_NORMAL, NULL};
-              }
-              opts[n] = RG_DIALOG_END;
-
-              rg_gui_dialog(_("Cheats"), opts, 0);
           }
-          RGCHEATS_EOF
-          python3 - <<'PY'
+          EOF_CHEATS_C
+          cat > /tmp/patches/cheats_edits.py <<'EOF_CHEATS_PY'
           from pathlib import Path
 
-          RG = Path("components/retro-go")
-          cmake = RG / "CMakeLists.txt"
-          ctxt = cmake.read_text()
-          if '"rg_cheats.c"' not in ctxt and "rg_cheats.c" not in ctxt:
-              for anchor in ['"rg_ai.c"', '"rg_gui.c"']:
-                  if anchor in ctxt:
-                      ctxt = ctxt.replace(anchor, f'{anchor}\n        "rg_cheats.c"', 1)
-                      break
-          if "rg_cheats.c PROPERTIES COMPILE_FLAGS" not in ctxt:
-              ctxt += '\nset_source_files_properties(rg_cheats.c PROPERTIES COMPILE_FLAGS "-Wno-error")\n'
-          cmake.write_text(ctxt)
+          def edit(path, pairs):
+              p = Path(path)
+              s = p.read_text()
+              for old, new in pairs:
+                  assert s.count(old) == 1, (path, old[:70])
+                  s = s.replace(old, new, 1)
+              p.write_text(s)
 
-          gui_h = RG / "rg_gui.h"
-          gh = gui_h.read_text()
-          if "rg_cheats_menu" not in gh:
-              gh = gh.replace("void rg_gui_game_menu(void);\n", "void rg_gui_game_menu(void);\nvoid rg_cheats_menu(void);\n", 1)
-              gui_h.write_text(gh)
+          RG = "components/retro-go/"
+          CORE = "retro-core/"
+          assert Path(RG + "rg_cheats.c").exists()
 
-          gui_c = RG / "rg_gui.c"
-          gc = gui_c.read_text()
-          opt_line = '        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n'
-          if opt_line in gc and "rg_cheats_menu" not in gc:
-              gc = gc.replace(opt_line, '        {7600, _("Cheats"),          NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n' + opt_line, 1)
-              gc = gc.replace('        case 6000: rg_gui_about_menu(); break;\n', '        case 7600: rg_cheats_menu(); break;\n        case 6000: rg_gui_about_menu(); break;\n', 1)
-              gui_c.write_text(gc)
-          PY
+          # engine hooks: once per frame, and the game menu
+          edit(RG + "rg_system.h", [("void rg_system_tick(int busyTime);\n",
+              "void rg_system_tick(int busyTime);\nvoid rg_cheats_tick(void); // applies the enabled cheats (rg_cheats.c)\nvoid rg_cheats_menu(void);\n")])
+          edit(RG + "rg_system.c", [("    statistics.ticks++;\n    // WDT_RELOAD(WDT_TIMEOUT);\n",
+              "    statistics.ticks++;\n    rg_cheats_tick();\n    // WDT_RELOAD(WDT_TIMEOUT);\n")])
+          edit(RG + "rg_gui.c", [
+           ('        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
+            '        {7600, _("Cheats"),          NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n'),
+           ('        case 6000: rg_gui_about_menu(); break;\n',
+            '        case 7600: rg_cheats_menu(); break;\n        case 6000: rg_gui_about_menu(); break;\n'),
+          ])
 
-      - name: In-game AI helper (hints, typed questions, screenshot)
-        if: ${{ inputs.with_ai }}
-        run: |
-          cd retro-go
-          cat > components/retro-go/rg_ai.c <<'RGAI_EOF'
+
+          # the new file only gets a harmless-warning exemption, like the other optional extras
+          edit(RG + "CMakeLists.txt", [("    -O2\n)\n",
+           "    -O2\n)\nset_source_files_properties(rg_cheats.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n")])
+
+          # Game Boy / Game Boy Color: a small public "poke" in the core, then a memory handler in the main file
+          edit(CORE + "components/gnuboy/gnuboy.h", [("void gnuboy_set_pad(int);\n",
+              "void gnuboy_set_pad(int);\nvoid gnuboy_poke(unsigned addr, int value); // cheats: write one byte of RAM\n")])
+          edit(CORE + "components/gnuboy/gnuboy.c", [("void gnuboy_set_pad(int pad)\n{",
+              "void gnuboy_poke(unsigned addr, int value)\n{\n\tif (addr >= 0x8000 && addr <= 0xFFFF)\n\t\twriteb(addr, (byte)value);\n}\n\nvoid gnuboy_set_pad(int pad)\n{")])
+          edit(CORE + "main/main_gbc.c", [
+           ("    const rg_handlers_t handlers = {\n",
+            "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n"),
+          ])
+          # the handler function has to exist before gbc_main()
+          src = Path(CORE + "main/main_gbc.c").read_text()
+          marker = "void gbc_main(void)\n{"
+          assert src.count(marker) == 1
+          src = src.replace(marker, "static int cheat_mem_write(int addr, int value)\n{\n    gnuboy_poke((unsigned)addr, value);\n    return value;\n}\n\n" + marker, 1)
+          Path(CORE + "main/main_gbc.c").write_text(src)
+
+          # NES
+          src = Path(CORE + "main/main_nes.c").read_text()
+          marker = "void nes_main(void)\n{"
+          assert src.count(marker) == 1 and src.count("    const rg_handlers_t handlers = {\n") == 1
+          src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
+          src = src.replace(marker,
+              "static int cheat_mem_write(int addr, int value)\n{\n    if (addr < 0x0800 || (addr >= 0x6000 && addr < 0x8000))\n        mem_putbyte((uint32_t)addr, (uint8_t)value);\n    return value;\n}\n\n" + marker, 1)
+          if "<nes/mem.h>" not in src:
+              src = src.replace("#include <nofrendo.h>\n", "#include <nofrendo.h>\n#include <nes/mem.h>\n", 1)
+          Path(CORE + "main/main_nes.c").write_text(src)
+
+          # SNES
+          src = Path(CORE + "main/main_snes.c").read_text()
+          marker = "void snes_main(void)\n{"
+          assert src.count(marker) == 1 and src.count("    const rg_handlers_t handlers = {\n") == 1
+          src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
+          src = src.replace(marker,
+              "static int cheat_mem_write(int addr, int value)\n{\n    if (addr >= 0x7E0000 && addr < 0x7E0000 + 0x20000 && Memory.RAM)\n        Memory.RAM[addr - 0x7E0000] = (uint8_t)value;\n    return value;\n}\n\n" + marker, 1)
+          Path(CORE + "main/main_snes.c").write_text(src)
+          print("cheats patch applied")
+          EOF_CHEATS_PY
+          cat > /tmp/patches/rg_ai.c <<'EOF_AI_C'
           // In-game AI helper (NVIDIA API, e.g. Nemotron). Added by the ESP32-S3 + ST7735 patch.
           // Setup: Wi-Fi is saved in the launcher (Options > Wi-Fi). The API key goes in the SD file retro-go/ai.txt
           #include "rg_system.h"
@@ -1017,6 +1232,7 @@ jobs:
               volatile bool done;
           } ai_req_t;
 
+          // ---------------------------------------------------------------- helpers
           static bool ai_load_config(ai_config_t *cfg)
           {
               memset(cfg, 0, sizeof(*cfg));
@@ -1069,6 +1285,7 @@ jobs:
               return "retro console";
           }
 
+          // "Super_Mario_Land_(World)_[!].gb" -> "Super Mario Land"
           static void ai_game_title(const char *path, char *out, size_t cap)
           {
               const char *base = rg_basename(path);
@@ -1091,7 +1308,7 @@ jobs:
                   if (depth > 0)
                       continue;
                   if (c == '.' && strchr(p + 1, '.') == NULL)
-                      break;
+                      break; // file extension
                   if (c == '_')
                       c = ' ';
                   if ((unsigned char)c < 0x20 || (unsigned char)c >= 0x80)
@@ -1132,6 +1349,7 @@ jobs:
               return o;
           }
 
+          // Turn the model's text into plain ASCII that the small font can show
           static void ai_sanitize(const char *in, char *out, size_t cap)
           {
               const char *think = strstr(in, "</think>");
@@ -1181,6 +1399,7 @@ jobs:
                   i += len;
               }
               out[o] = 0;
+              // trim leading whitespace/newlines
               size_t lead = 0;
               while (out[lead] == ' ' || out[lead] == '\n')
                   lead++;
@@ -1188,6 +1407,7 @@ jobs:
                   memmove(out, out + lead, o - lead + 1);
           }
 
+          // Break text into lines of at most `cols` characters. Lines point into `out`.
           static int ai_wrap(const char *src, char *out, size_t cap, char **lines, int max_lines, int cols)
           {
               size_t o = 0;
@@ -1233,6 +1453,7 @@ jobs:
               return n;
           }
 
+          // ---------------------------------------------------------------- reply viewer
           static void ai_viewer(const char *title, const char *text, bool is_error)
           {
               char *wrapped = rg_alloc(strlen(text) * 2 + 64, MEM_SLOW);
@@ -1293,6 +1514,7 @@ jobs:
               free(lines);
           }
 
+          // ---------------------------------------------------------------- network
           static bool ai_connect(void)
           {
               if (!rg_network_init())
@@ -1474,6 +1696,7 @@ jobs:
               snprintf(out, cap, "AI error %d.%s%s", r->status, hint, detail);
           }
 
+          // Runs one request and shows the answer
           static void ai_ask(const char *question, bool with_screen)
           {
               ai_config_t cfg;
@@ -1590,7 +1813,7 @@ jobs:
                   }
               }
 
-              rg_network_wifi_stop();
+              rg_network_wifi_stop(); // free the radio and some RAM while we play
               free(body);
               free(resp);
               free(req);
@@ -1666,7 +1889,7 @@ jobs:
               }
           }
 
-          #else
+          #else // networking disabled or not an ESP build
 
           void rg_ai_helper(void)
           {
@@ -1674,9 +1897,8 @@ jobs:
           }
 
           #endif
-
-          RGAI_EOF
-          cat > /tmp/ai_edits.py <<'AIEDITS_EOF'
+          EOF_AI_C
+          cat > /tmp/patches/ai_edits.py <<'EOF_AI_PY'
           from pathlib import Path
 
           def edit(path, pairs):
@@ -1700,25 +1922,177 @@ jobs:
             '        case 7500: rg_ai_helper(); break;\n        case 6000: rg_gui_about_menu(); break;\n'),
           ])
 
+          # the AI file talks to the network: do not let a harmless warning stop the build
           edit(RG + "CMakeLists.txt", [("    -O2\n)\n",
            "    -O2\n)\nset_source_files_properties(rg_ai.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n")])
 
+          # keep internal RAM free while the AI uses Wi-Fi + TLS: put the big network buffers in PSRAM
           sdk = Path(RG + "targets/esp32-s3-st7735/sdkconfig")
           sdk.write_text(sdk.read_text().rstrip("\n") + "\n\n# AI helper: network buffers in PSRAM\nCONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y\nCONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y\n")
           print("AI helper patch applied")
+          EOF_AI_PY
+          cat > /tmp/patches/verify.py <<'EOF_VERIFY'
+          import glob, hashlib, struct, sys
 
-          AIEDITS_EOF
-          python3 /tmp/ai_edits.py
+          def check_app(d, off):
+              nseg, hashed = d[off + 1], d[off + 23]
+              p, cs = off + 24, 0xEF
+              for _ in range(nseg):
+                  _addr, ln = struct.unpack('<II', d[p:p + 8]); p += 8
+                  for b in d[p:p + ln]:
+                      cs ^= b
+                  p += ln
+              end = p + ((16 - ((p - off) % 16)) if (p - off) % 16 else 16) - 1
+              ok_sum = d[end] == cs
+              end += 1
+              ok_sha = True
+              if hashed:
+                  ok_sha = hashlib.sha256(d[off:end]).digest() == d[end:end + 32]
+              return ok_sum and ok_sha
 
-      - name: Build image
+          bad = False
+          files = sorted(glob.glob('out/*.bin'))
+          if not files:
+              print('No .bin file found'); sys.exit(1)
+          for f in files:
+              d = open(f, 'rb').read()
+              print(f'== {f}: {len(d)} bytes ({len(d)/1048576:.2f} MB)')
+              if d[0] != 0xE9:
+                  print('  FAIL: not an ESP image'); bad = True; continue
+              chip = struct.unpack('<H', d[12:14])[0]
+              print(f'  chip id {chip} ({"ESP32-S3" if chip == 9 else "WRONG CHIP"}), flash size/freq byte {d[3]:#04x}')
+              bad |= chip != 9
+              if (d[3] >> 4) != 4:
+                  print('  WARNING: image header is not set for 16 MB flash')
+              if not check_app(d, 0):
+                  print('  FAIL: bootloader checksum'); bad = True
+              pt = d[0x8000:0x8000 + 0xC00]
+              for i in range(0, len(pt), 32):
+                  e = pt[i:i + 32]
+                  if e[:2] != b'\xaa\x50':
+                      break
+                  t, st, off, size = struct.unpack('<BBII', e[2:12])
+                  name = e[12:28].split(b'\0')[0].decode()
+                  ok = True
+                  if t == 0:
+                      ok = check_app(d, off)
+                  print(f'  {name:11} offset {off:#09x} size {size/1048576:5.2f} MB {"ok" if ok else "FAIL"}')
+                  bad |= not ok
+          sys.exit(1 if bad else 0)
+          EOF_VERIFY
+
+      - name: 4. Apply the core improvements (sharp Game Boy text, button remap, screen fixes, turbo)
         run: |
           cd retro-go
-          . /opt/esp/idf/export.sh
-          python rg_tool.py --target=esp32-s3-st7735 build-img
-          ls -la *.img
+          for p in crop_patch remap_patch features_patch; do
+            echo "== $p"
+            python3 /tmp/patches/$p.py
+          done
+          # skip the slow PSRAM memory test at every boot
+          sed -i 's/^CONFIG_SPIRAM_MEMTEST=y/CONFIG_SPIRAM_MEMTEST=n/' components/retro-go/targets/esp32-s3-st7735/sdkconfig
 
-      - name: Upload image
+      - name: 5. Build (all ticked features, falls back to smaller builds if needed)
+        run: |
+          . /opt/esp/idf/export.sh > /dev/null 2>&1
+
+          FEATURES=()
+          [ "${WITH_CHEATS}" = "true" ] && FEATURES+=(cheats)
+          [ "${WITH_AI}" = "true" ] && FEATURES+=(ai)
+
+          apply_feature() {
+            local dir="$1" feature="$2"
+            case "$feature" in
+              cheats) ( cd "$dir" && cp /tmp/patches/rg_cheats.c components/retro-go/rg_cheats.c && python3 /tmp/patches/cheats_edits.py ) ;;
+              ai)     ( cd "$dir" && cp /tmp/patches/rg_ai.c components/retro-go/rg_ai.c && python3 /tmp/patches/ai_edits.py ) ;;
+            esac
+          }
+
+          build_variant() {
+            local dir="$1"; shift
+            rm -rf "$dir" && cp -a retro-go "$dir" || return 1
+            for f in "$@"; do apply_feature "$dir" "$f" || return 1; done
+            ( cd "$dir" && python rg_tool.py --target=esp32-s3-st7735 build-img ) || return 1
+            ls "$dir"/retro-go_*_esp32-s3-st7735.img > /dev/null 2>&1
+          }
+
+          mkdir -p out
+          BUILT=""
+          for ((k=${#FEATURES[@]}; k>=0; k--)); do
+            if [ "$k" -eq 0 ]; then NAME="basic"; else NAME=$(IFS=+; echo "${FEATURES[*]:0:$k}"); fi
+            echo "::group::Variant: $NAME"
+            if build_variant "tree-$NAME" "${FEATURES[@]:0:$k}"; then
+              echo "::endgroup::"
+              BUILT="$NAME"
+              break
+            fi
+            echo "::endgroup::"
+            echo "::warning title=Variant failed::The '$NAME' build failed, trying a smaller one"
+          done
+
+          if [ -z "$BUILT" ]; then
+            echo "::error::Every variant failed to build. Open the first 'Variant' group above to see why."
+            exit 1
+          fi
+
+          cp "tree-$BUILT"/retro-go_*_esp32-s3-st7735.img "out/retro-go-esp32s3-st7735-$BUILT.bin"
+          {
+            echo "Built variant: $BUILT"
+            echo "Retro-Go commit: $RETRO_GO_COMMIT"
+            echo "Flash the .bin at address 0x0"
+          } > out/BUILD_INFO.txt
+          echo "### Built variant: $BUILT" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 6. Check the image
+        run: python3 /tmp/patches/verify.py
+
+      - name: 7. Add the wiring sheet
+        run: |
+          cat > out/README.txt <<'EOF_README'
+          WIRING (ESP32-S3 N16R8 dev board, 1.8" ST7735, SD on the same SPI pins as the screen)
+
+          DISPLAY (8 pin)
+            VCC   -> 3V3
+            GND   -> GND
+            CS    -> GPIO 40
+            RESET -> 3V3 (tie high, the firmware resets the screen with a command)
+            A0/DC -> GPIO 38
+            SDA   -> GPIO 1
+            SCK   -> GPIO 42
+            LED   -> 3V3
+
+          SD CARD (4 pin on the back of the screen)
+            SD_CS   -> GPIO 47
+            SD_MOSI -> GPIO 1  (same wire as SDA)
+            SD_MISO -> GPIO 21
+            SD_SCK  -> GPIO 42 (same wire as SCK)
+
+          BUTTONS (other leg of every button to GND)
+            UP GPIO 4, DOWN GPIO 6, LEFT GPIO 15, RIGHT GPIO 17
+            A GPIO 8, B GPIO 9, START GPIO 11, SELECT GPIO 13
+
+          FLASHING
+            Flash the .bin file at address 0x0 (Chrome web flasher, or esptool).
+            If the board is not found: hold BOOT, tap RST, release BOOT.
+
+          IN GAME
+            SELECT+START = game menu, SELECT+A = options.
+            Game menu > Cheats, AI helper. Options > Buttons, Turbo & test, Screen fixes.
+
+          CHEATS (per game, typed on the device)
+            Game Boy / Color : GameShark, 8 digits, like 01FF2DD0 (only codes starting with 01)
+            NES              : RAM code AAAA:VV, like 075A:09 (not Game Genie letters)
+            SNES             : Pro Action Replay, 8 digits, like 7E0DBE05 (RAM codes 7E/7F)
+
+          AI HELPER SETUP
+            1) Launcher > Options > Wi-Fi: save your network.
+            2) SD card file retro-go/ai.txt, first line = your NVIDIA API key.
+               Optional lines: model=...  vision=...
+            Never put the key in the workflow file.
+          EOF_README
+
+      - name: 8. Upload the firmware
         uses: actions/upload-artifact@v4
         with:
-          name: retro-go-image
-          path: retro-go/*.img
+          name: retro-go-firmware
+          path: out/*
+          if-no-files-found: error
