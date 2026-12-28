@@ -2466,7 +2466,7 @@ jobs:
                       // Basic 8 font: show a moving window of the full selected title.
                       size_t len = strlen(label);
                       size_t window = RG_MIN((size_t)(gui.width / 6), sizeof(visible) - 1);
-                      size_t offset = (rg_system_timer() / 350000) % (len + 4);
+                      size_t offset = (rg_system_timer() / 280000) % (len + 4);
                       for (size_t n = 0; n < window; ++n)
                       {
                           size_t pos = (offset + n) % (len + 4);
@@ -2506,7 +2506,7 @@ jobs:
                       if (selected_item && selected_item->text &&
                           strlen(selected_item->text) > (size_t)(gui.width / 6))
                           redraw_pending = true;
-                      next_title_redraw = rg_system_timer() + 180000;
+                      next_title_redraw = rg_system_timer() + 140000;
                   }
                   if (redraw_pending)
                   {
