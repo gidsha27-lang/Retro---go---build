@@ -8,6 +8,7 @@
 # a smaller build (see the "Built variant" note on the run page), so you always get a working image.
 
 name: build-retro-go
+run-name: "S3Boy firmware build #${{ github.run_number }}"
 
 on:
   workflow_dispatch:
@@ -32,6 +33,7 @@ defaults:
 
 jobs:
   build:
+    name: Build ESP32-S3 ST7735 firmware
     runs-on: ubuntu-latest
     container: espressif/idf:release-v4.4
     timeout-minutes: 120
@@ -2653,9 +2655,35 @@ jobs:
             Never put the API key inside this workflow file.
           EOF_README
 
-      - name: 8. Upload the firmware
+      - name: 8. Diagnose firmware output
+        if: always()
+        run: |
+          echo "Workflow marker: S3BOY_SCROLL_TITLES_DIAGNOSTIC_V1"
+          echo "Workflow file: $GITHUB_WORKFLOW"
+          echo "Run number: $GITHUB_RUN_NUMBER"
+          echo "Commit: $GITHUB_SHA"
+          echo "Workflow status: ${{ job.status }}"
+          echo "Contents of workspace:"
+          pwd
+          ls -lah
+          echo "Contents of out/:"
+          if [ -d out ]; then
+            find out -maxdepth 2 -type f -printf '%p (%s bytes)\n' | sort
+          else
+            echo "ERROR: out/ directory was not created"
+          fi
+          if [ -d out ] && find out -maxdepth 1 -type f -name '*.bin' -size +0c | grep -q .; then
+            echo "Firmware binary found."
+          else
+            echo "ERROR: No non-empty firmware .bin found in out/"
+            exit 1
+          fi
+
+      - name: 9. Upload the firmware artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: retro-go-firmware
-          path: out/*
+          path: out/
           if-no-files-found: error
+          retention-days: 7
