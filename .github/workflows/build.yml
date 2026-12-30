@@ -2645,7 +2645,7 @@ jobs:
             local dir="$1"; shift
             rm -rf "$dir" && cp -a retro-go "$dir" || return 1
             for f in "$@"; do apply_feature "$dir" "$f" || return 1; done
-            ( cd "$dir" && python rg_tool.py --target=esp32-s3-st7735 build-img ) || return 1
+            ( cd "$dir" && python rg_tool.py --target=esp32-s3-st7735 --with-networking build-img ) || return 1
             ls "$dir"/retro-go_*_esp32-s3-st7735.img > /dev/null 2>&1
           }
 
