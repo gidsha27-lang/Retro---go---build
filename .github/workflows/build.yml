@@ -1,4 +1,4 @@
-# Retro-Go for an ESP32-S3 N16R8 board + 1.8" ST7735 + microSD + 8 buttons.
+yaml_content = r'''# Retro-Go for an ESP32-S3 N16R8 board + 1.8" ST7735 + microSD + 8 buttons.
 #
 # HOW TO USE (phone is enough): Actions > this workflow > Run workflow > Run workflow.
 # When it shows a green tick, open the run, download the artifact "retro-go-firmware",
@@ -180,7 +180,7 @@ jobs:
           // Only 8 buttons, so MENU and OPTION are combos
           #define RG_GAMEPAD_VIRT_MAP {\
               {RG_KEY_MENU,   .src = RG_KEY_SELECT | RG_KEY_START},\
-              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_A},\
+              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_B},\
           }
 
           // Hold SELECT+START while powering on to open the recovery menu (the default is "any button", which a stray wire can trigger)
@@ -2615,7 +2615,7 @@ jobs:
             If the board is not found: hold BOOT, tap RST, release BOOT.
 
           IN GAME
-            SELECT+START = game menu, SELECT+A = options.
+            SELECT+START = game menu, SELECT+B = options.
             Game menu > Cheats, AI helper. Options > Buttons, Turbo & test, Screen fixes.
             On-screen keyboard (cheats / AI question): A=type, B=backspace, SELECT=ABC/abc/!@#, START=OK.
 
@@ -2687,3 +2687,9 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 7
+'''
+
+with open("build-retro-go-scroll-titles-faster-diagnostic-v2.yml", "w", encoding="utf-8") as f:
+    f.write(yaml_content)
+
+print("Saved build-retro-go-scroll-titles-faster-diagnostic-v2.yml successfully.")
