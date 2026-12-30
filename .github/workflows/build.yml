@@ -1,3 +1,4 @@
+# Retro-Go for an ESP32-S3 N16R8 board + 1.8" ST7735 + microSD + 8 buttons.
 #
 # HOW TO USE (phone is enough): Actions > this workflow > Run workflow > Run workflow.
 # When it shows a green tick, open the run, download the artifact "retro-go-firmware",
@@ -7,13 +8,20 @@
 # a smaller build (see the "Built variant" note on the run page), so you always get a working image.
 
 name: build-retro-go
-run-name: "S3Boy firmware build #${{ github.run_number }}"
 
 on:
   workflow_dispatch:
     inputs:
       with_cheats:
         description: "Add the cheat code menu (game menu > Cheats)"
+        type: boolean
+        default: true
+      with_perf:
+        description: "Add Frameskip option and remembered Overclock (Options menu)"
+        type: boolean
+        default: true
+      with_extras:
+        description: "Add Upload games over Wi-Fi + faster title scrolling (Options menu)"
         type: boolean
         default: true
       with_ai:
@@ -24,6 +32,8 @@ on:
 env:
   RETRO_GO_COMMIT: 4ced120669750ca7228fd0414211430c1d923166
   WITH_CHEATS: ${{ inputs.with_cheats }}
+  WITH_PERF: ${{ inputs.with_perf }}
+  WITH_EXTRAS: ${{ inputs.with_extras }}
   WITH_AI: ${{ inputs.with_ai }}
 
 defaults:
@@ -32,11 +42,20 @@ defaults:
 
 jobs:
   build:
-    name: Build ESP32-S3 ST7735 firmware
     runs-on: ubuntu-latest
     container: espressif/idf:release-v4.4
     timeout-minutes: 120
     steps:
+      - name: 0. Check that this workflow file was pasted completely
+        uses: actions/checkout@v4
+
+      - name: 0b. Look for the end marker
+        run: |
+          if ! grep -rq "END_OF_WORKFLOW_FIL[E]" .github/workflows; then
+            echo "::error title=File cut off::This workflow file is incomplete (the paste was cut off). Paste it again, or upload the file instead of pasting."
+            exit 1
+          fi
+
       - name: 1. Get Retro-Go (pinned version)
         run: |
           git config --global --add safe.directory '*'
@@ -179,7 +198,7 @@ jobs:
           // Only 8 buttons, so MENU and OPTION are combos
           #define RG_GAMEPAD_VIRT_MAP {\
               {RG_KEY_MENU,   .src = RG_KEY_SELECT | RG_KEY_START},\
-              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_B},\
+              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_A},\
           }
 
           // Hold SELECT+START while powering on to open the recovery menu (the default is "any button", which a stray wire can trigger)
@@ -205,2320 +224,317 @@ jobs:
           #define RG_GPIO_SDSPI_CS            GPIO_NUM_47
           HEADER_EOF
 
-      - name: 3. Install the patch scripts
+      - name: 3. Unpack the patch scripts
         run: |
           mkdir -p /tmp/patches
-          cat > /tmp/patches/crop_patch.py <<'EOF_CROP'
-          from pathlib import Path
-
-          p = Path("components/retro-go/rg_display.c")
-          s = p.read_text()
-
-          # 1) Oversized images are cropped 1:1 around the centre instead of overflowing the screen
-          old = """    // Everything works better when we use even dimensions!
-              new_width &= ~1;
-              new_height &= ~1;
-
-              display.viewport.left = (screen_width - new_width) / 2;
-              display.viewport.top = (screen_height - new_height) / 2;
-              display.viewport.width = new_width;
-              display.viewport.height = new_height;
-
-              display.viewport.step_x = (float)src_width / display.viewport.width;
-              display.viewport.step_y = (float)src_height / display.viewport.height;
-
-              display.viewport.filter_x = (config.filter == RG_DISPLAY_FILTER_HORIZ || config.filter == RG_DISPLAY_FILTER_BOTH) &&
-                                          (config.scaling && (display.viewport.width % src_width) != 0);
-              display.viewport.filter_y = (config.filter == RG_DISPLAY_FILTER_VERT || config.filter == RG_DISPLAY_FILTER_BOTH) &&
-                                          (config.scaling && (display.viewport.height % src_height) != 0);
-
-              memset(screen_line_checksum, 0, sizeof(screen_line_checksum));
-
-              for (int x = 0; x < screen_width; ++x)
-                  map_viewport_to_source_x[x] = FLOAT_TO_INT(x * display.viewport.step_x);
-              for (int y = 0; y < screen_height; ++y)
-                  map_viewport_to_source_y[y] = FLOAT_TO_INT(y * display.viewport.step_y);
-          """
-          new = """    // Everything works better when we use even dimensions!
-              new_width &= ~1;
-              new_height &= ~1;
-
-              // If the image is bigger than the screen, show a sharp 1:1 crop of its centre
-              // (for example Game Boy 160x144 on a 160x128 screen loses one tile row at the top and bottom).
-              const int full_width = new_width;
-              const int full_height = new_height;
-              int crop_x = 0, crop_y = 0;
-              if (new_width > screen_width)
-              {
-                  crop_x = (new_width - screen_width) / 2;
-                  new_width = screen_width;
-              }
-              if (new_height > screen_height)
-              {
-                  crop_y = (new_height - screen_height) / 2;
-                  new_height = screen_height;
-              }
-
-              display.viewport.left = (screen_width - new_width) / 2;
-              display.viewport.top = (screen_height - new_height) / 2;
-              display.viewport.width = new_width;
-              display.viewport.height = new_height;
-
-              display.viewport.step_x = (float)src_width / full_width;
-              display.viewport.step_y = (float)src_height / full_height;
-
-              display.viewport.filter_x = (config.filter == RG_DISPLAY_FILTER_HORIZ || config.filter == RG_DISPLAY_FILTER_BOTH) &&
-                                          (config.scaling && (full_width % src_width) != 0);
-              display.viewport.filter_y = (config.filter == RG_DISPLAY_FILTER_VERT || config.filter == RG_DISPLAY_FILTER_BOTH) &&
-                                          (config.scaling && (full_height % src_height) != 0);
-
-              memset(screen_line_checksum, 0, sizeof(screen_line_checksum));
-
-              for (int x = 0; x < screen_width; ++x)
-                  map_viewport_to_source_x[x] = RG_MIN(FLOAT_TO_INT((x + crop_x) * display.viewport.step_x), src_width - 1);
-              for (int y = 0; y < screen_height; ++y)
-                  map_viewport_to_source_y[y] = RG_MIN(FLOAT_TO_INT((y + crop_y) * display.viewport.step_y), src_height - 1);
-          """
-          assert old in s
-          s = s.replace(old, new, 1)
-
-          # 2) Game Boy / Game Boy Color default to "Off" (1:1, no blur). Everything else keeps "Fit".
-          old = "void rg_display_init(void)\n{"
-          new = """static int default_scaling(void)
-          {
-              const char *ns = rg_system_get_app()->configNs;
-              if (ns && (strcmp(ns, "gb") == 0 || strcmp(ns, "gbc") == 0))
-                  return RG_DISPLAY_SCALING_OFF;
-              return RG_DISPLAY_SCALING_FIT;
-          }
-
-          void rg_display_init(void)
-          {"""
-          assert old in s
-          s = s.replace(old, new, 1)
-          old = ".scaling = rg_settings_get_number(NS_APP, SETTING_SCALING, RG_DISPLAY_SCALING_FIT),"
-          assert old in s
-          s = s.replace(old, ".scaling = rg_settings_get_number(NS_APP, SETTING_SCALING, default_scaling()),", 1)
-          p.write_text(s)
-          print("crop patch applied")
-          EOF_CROP
-          cat > /tmp/patches/remap_patch.py <<'EOF_REMAP'
-          from pathlib import Path
-
-          # ---------- rg_input.h ----------
-          p = Path("components/retro-go/rg_input.h")
-          s = p.read_text()
-          old = "bool rg_input_key_is_present(rg_key_t mask);\n"
-          assert old in s
-          new = old + """
-          // Per-game button remapping. Slots are: Up, Down, Left, Right, A, B, Start, Select.
-          // Pressing physical button <src> acts as button <dst> (identity = unchanged).
-          #define RG_REMAP_COUNT 8
-          void rg_input_set_remap(int src, int dst);
-          int rg_input_get_remap(int src);
-          const char *rg_input_get_remap_name(int index);
-          void rg_input_reset_remap(void);
-          void rg_input_pause_remap(bool pause);
-          void rg_input_load_remap(void);
-          """
-          p.write_text(s.replace(old, new, 1))
-
-          # ---------- rg_input.c ----------
-          p = Path("components/retro-go/rg_input.c")
-          s = p.read_text()
-          old = "static void input_task(void *arg)\n{"
-          assert old in s
-          new = """// ---- Per-game button remapping ----
-          #define SETTING_BUTTON_MAP "ButtonMap"
-          static const rg_key_t remap_keys[RG_REMAP_COUNT] = {
-              RG_KEY_UP, RG_KEY_DOWN, RG_KEY_LEFT, RG_KEY_RIGHT, RG_KEY_A, RG_KEY_B, RG_KEY_START, RG_KEY_SELECT,
-          };
-          static const char *const remap_names[RG_REMAP_COUNT] = {
-              "Up", "Down", "Left", "Right", "A", "B", "Start", "Select",
-          };
-          static volatile uint8_t remap_dst[RG_REMAP_COUNT] = {0, 1, 2, 3, 4, 5, 6, 7};
-          static volatile bool remap_active = false;
-          static volatile int remap_paused = 0;
-
-          static void remap_update_active(void)
-          {
-              bool active = false;
-              for (int i = 0; i < RG_REMAP_COUNT; ++i)
-                  active |= (remap_dst[i] != i);
-              remap_active = active;
-          }
-
-          void rg_input_set_remap(int src, int dst)
-          {
-              if (src < 0 || src >= RG_REMAP_COUNT || dst < 0 || dst >= RG_REMAP_COUNT)
-                  return;
-              remap_dst[src] = dst;
-              remap_update_active();
-          }
-
-          int rg_input_get_remap(int src)
-          {
-              return (src >= 0 && src < RG_REMAP_COUNT) ? remap_dst[src] : 0;
-          }
-
-          const char *rg_input_get_remap_name(int index)
-          {
-              return (index >= 0 && index < RG_REMAP_COUNT) ? remap_names[index] : "?";
-          }
-
-          void rg_input_reset_remap(void)
-          {
-              for (int i = 0; i < RG_REMAP_COUNT; ++i)
-                  remap_dst[i] = i;
-              remap_update_active();
-          }
-
-          // Menus must always see the real buttons, otherwise a bad mapping could lock you out of the menu
-          void rg_input_pause_remap(bool pause)
-          {
-              if (pause)
-                  remap_paused++;
-              else if (remap_paused > 0)
-                  remap_paused--;
-          }
-
-          void rg_input_load_remap(void)
-          {
-              rg_input_reset_remap();
-              const rg_app_t *app = rg_system_get_app();
-              if (app->isLauncher || !app->romPath || !app->romPath[0])
-                  return;
-              if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))
-                  return;
-              uint32_t packed = (uint32_t)rg_settings_get_number(NS_FILE, SETTING_BUTTON_MAP, 0);
-              for (int i = 0; i < RG_REMAP_COUNT; ++i)
-                  remap_dst[i] = (packed >> (3 * i)) & 7;
-              remap_update_active();
-          }
-
-          static uint32_t apply_remap(uint32_t state)
-          {
-              if (!remap_active || remap_paused > 0)
-                  return state;
-              uint32_t mask = 0;
-              for (int i = 0; i < RG_REMAP_COUNT; ++i)
-                  mask |= remap_keys[i];
-              uint32_t out = state & ~mask;
-              for (int i = 0; i < RG_REMAP_COUNT; ++i)
-              {
-                  if (state & remap_keys[i])
-                      out |= remap_keys[remap_dst[i]];
-              }
-              return out;
-          }
-
-          static void input_task(void *arg)
-          {"""
-          s = s.replace(old, new, 1)
-          old = "            gamepad_state = local_gamepad_state;\n"
-          assert old in s
-          s = s.replace(old, "            gamepad_state = apply_remap(local_gamepad_state);\n", 1)
-          p.write_text(s)
-
-          # ---------- rg_system.c : load the saved mapping once the ROM path is known ----------
-          p = Path("components/retro-go/rg_system.c")
-          s = p.read_text()
-          old = '    app.romPath = app.bootArgs ?: ""; // For whatever reason some of our code isn\'t NULL-aware, sigh..\n'
-          assert old in s
-          s = s.replace(old, old + "    rg_input_load_remap();\n", 1)
-          p.write_text(s)
-
-          # ---------- rg_gui.c : menus never see remapped buttons + "Buttons" menu ----------
-          p = Path("components/retro-go/rg_gui.c")
-          s = p.read_text()
-          old = "intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, int selected_index)\n{"
-          assert old in s
-          new = """static intptr_t rg_gui_dialog_impl(const char *title, const rg_gui_option_t *options_const, int selected_index);
-
-          intptr_t rg_gui_dialog(const char *title, const rg_gui_option_t *options_const, int selected_index)
-          {
-              rg_input_pause_remap(true);
-              intptr_t result = rg_gui_dialog_impl(title, options_const, selected_index);
-              rg_input_pause_remap(false);
-              return result;
-          }
-
-          static intptr_t rg_gui_dialog_impl(const char *title, const rg_gui_option_t *options_const, int selected_index)
-          {"""
-          s = s.replace(old, new, 1)
-
-          old = "static rg_gui_event_t show_clock_cb(rg_gui_option_t *option, rg_gui_event_t event)\n{"
-          assert old in s
-          new = """static void button_remap_save(void)
-          {
-              uint32_t packed = 0;
-              for (int i = 0; i < RG_REMAP_COUNT; ++i)
-                  packed |= ((uint32_t)rg_input_get_remap(i) & 7) << (3 * i);
-              rg_settings_set_number(NS_FILE, "ButtonMap", packed);
-          }
-
-          static rg_gui_event_t button_remap_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              int src = (int)option->arg;
-              int dst = rg_input_get_remap(src);
-              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
-              {
-                  dst = (dst + (event == RG_DIALOG_NEXT ? 1 : RG_REMAP_COUNT - 1)) % RG_REMAP_COUNT;
-                  rg_input_set_remap(src, dst);
-                  button_remap_save();
-              }
-              strcpy(option->value, rg_input_get_remap_name(dst));
-              return RG_DIALOG_VOID;
-          }
-
-          static rg_gui_event_t button_remap_reset_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              if (event == RG_DIALOG_ENTER)
-              {
-                  rg_input_reset_remap();
-                  rg_settings_delete(NS_FILE, "ButtonMap");
-                  return RG_DIALOG_REDRAW;
-              }
-              return RG_DIALOG_VOID;
-          }
-
-          static rg_gui_event_t button_remap_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              if (event == RG_DIALOG_ENTER)
-              {
-                  const rg_gui_option_t options[] = {
-                      {0, _("UP ->"),     "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      {1, _("DOWN ->"),   "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      {2, _("LEFT ->"),   "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      {3, _("RIGHT ->"),  "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      {4, _("A ->"),      "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      {5, _("B ->"),      "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      {6, _("START ->"),  "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      {7, _("SELECT ->"), "-", RG_DIALOG_FLAG_NORMAL, &button_remap_opt_cb},
-                      RG_DIALOG_SEPARATOR,
-                      {0, _("Reset to default"),      NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_reset_cb},
-                      RG_DIALOG_END,
-                  };
-                  rg_gui_dialog(_("Buttons (this game)"), options, 0);
-              }
-              return RG_DIALOG_VOID;
-          }
-
-          """ + old
-          s = s.replace(old, new, 1)
-
-          old = """        {0, _(\"Speed\"),         \"-\", RG_DIALOG_FLAG_NORMAL, &speedup_update_cb},\n"""
-          assert old in s
-          s = s.replace(old, old + """        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n""", 1)
-          p.write_text(s)
-          print("remap patch applied")
-          EOF_REMAP
-          cat > /tmp/patches/features_patch.py <<'EOF_FEATURES'
-          from pathlib import Path
-
-          def edit(path, pairs):
-              p = Path(path)
-              s = p.read_text()
-              for old, new in pairs:
-                  assert s.count(old) == 1, (path, old[:60])
-                  s = s.replace(old, new, 1)
-              p.write_text(s)
-
-          RG = "components/retro-go/"
-
-          # ---------------- target config: switch the runtime screen tweaks on ----------------
-          cfg = Path(RG + "targets/esp32-s3-st7735/config.h")
-          cfg.write_text(cfg.read_text().rstrip("\n") + "\n\n// Runtime screen fixes menu (flip 180, RGB/BGR, invert, gamma)\n#define RG_SCREEN_PANEL_TWEAKS\n")
-
-          # ---------------- ST7735 driver: apply orientation / colour tweaks at runtime ----------------
-          edit(RG + "drivers/display/ili9341.h", [(
-          "static void lcd_deinit(void)\n{",
-          """#ifdef RG_SCREEN_PANEL_TWEAKS
-          // Runtime panel tweaks (Options > Screen fixes). XOR 6 flips MX and MY = a 180 degree turn.
-          static void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma)
-          {
-              const int rotation = RG_SCREEN_ROTATION ^ (flip ? 6 : 0);
-              const int bgr_bit = (RG_SCREEN_RGB_BGR ? 1 : 0) ^ (bgr ? 1 : 0);
-              ILI9341_CMD(0x36, (bgr_bit ? 0x08 : 0x00) | (rotation << 5));
-              ILI9341_CMD(invert ? 0x21 : 0x20);
-              if (alt_gamma)
-              {
-                  ILI9341_CMD(0xE0, 0x04, 0x22, 0x07, 0x0A, 0x2E, 0x30, 0x25, 0x2A, 0x28, 0x26, 0x2E, 0x3A, 0x00, 0x01, 0x03, 0x13);
-                  ILI9341_CMD(0xE1, 0x04, 0x16, 0x06, 0x0D, 0x2D, 0x26, 0x23, 0x27, 0x27, 0x25, 0x2D, 0x3B, 0x00, 0x01, 0x04, 0x13);
-              }
-              else
-              {
-                  ILI9341_CMD(0xE0, 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2d, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10);
-                  ILI9341_CMD(0xE1, 0x03, 0x1d, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10);
-              }
-          }
-          #endif
-
-          static void lcd_deinit(void)
-          {""")])
-
-          # ---------------- rg_display.c / .h ----------------
-          edit(RG + "rg_display.c", [
-          ("static void lcd_set_rotation(int rotation);\n",
-           "static void lcd_set_rotation(int rotation);\n#ifdef RG_SCREEN_PANEL_TWEAKS\nstatic void lcd_apply_panel(int flip, int bgr, int invert, int alt_gamma);\n#endif\n"),
-          ("static int default_scaling(void)\n{",
-          """#ifdef RG_SCREEN_PANEL_TWEAKS
-          static int panel_opts[4];
-          static const char *const panel_keys[4] = {"PanelFlip", "PanelBGR", "PanelInvert", "PanelGamma"};
-
-          static void panel_apply(void)
-          {
-              lcd_apply_panel(panel_opts[0], panel_opts[1], panel_opts[2], panel_opts[3]);
-          }
-
-          static void panel_load(void)
-          {
-              for (int i = 0; i < 4; ++i)
-                  panel_opts[i] = rg_settings_get_number(NS_GLOBAL, panel_keys[i], 0) ? 1 : 0;
-              panel_apply();
-          }
-
-          int rg_display_get_panel(int option)
-          {
-              return (option >= 0 && option < 4) ? panel_opts[option] : 0;
-          }
-
-          void rg_display_set_panel(int option, int value)
-          {
-              if (option < 0 || option >= 4)
-                  return;
-              panel_opts[option] = value ? 1 : 0;
-              rg_settings_set_number(NS_GLOBAL, panel_keys[option], panel_opts[option]);
-              panel_apply();
-          }
-          #else
-          static void panel_load(void) {}
-          int rg_display_get_panel(int option) { return 0; }
-          void rg_display_set_panel(int option, int value) {}
-          #endif
-
-          static int default_scaling(void)
-          {"""),
-          ("    lcd_init();\n    rg_display_clear(C_BLACK);\n",
-           "    lcd_init();\n    panel_load();\n    rg_display_clear(C_BLACK);\n"),
-          ])
-          edit(RG + "rg_display.h", [(
-          "void rg_display_set_custom_zoom(double factor);\n",
-          "void rg_display_set_custom_zoom(double factor);\n// Runtime panel tweaks: 0 = flip 180, 1 = RGB/BGR, 2 = invert colours, 3 = alternative gamma\nint rg_display_get_panel(int option);\nvoid rg_display_set_panel(int option, int value);\n")])
-
-          # ---------------- rg_input: turbo A / B ----------------
-          edit(RG + "rg_input.h", [(
-          "void rg_input_load_remap(void);\n",
-          "void rg_input_load_remap(void);\n// Turbo (rapid fire) while a key is held; saved per game\nvoid rg_input_set_turbo(rg_key_t key, bool enabled);\nbool rg_input_get_turbo(rg_key_t key);\n")])
-          edit(RG + "rg_input.c", [
-          ("static volatile int remap_paused = 0;\n",
-           "static volatile int remap_paused = 0;\nstatic volatile uint32_t turbo_keys = 0;\n"),
-          ("    rg_input_reset_remap();\n    const rg_app_t *app = rg_system_get_app();\n",
-           "    rg_input_reset_remap();\n    turbo_keys = 0;\n    const rg_app_t *app = rg_system_get_app();\n"),
-          ("    if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))\n        return;\n",
-           "    turbo_keys = (uint32_t)rg_settings_get_number(NS_FILE, \"TurboKeys\", 0);\n    if (!rg_settings_exists(NS_FILE, SETTING_BUTTON_MAP))\n        return;\n"),
-          ("static uint32_t apply_remap(uint32_t state)\n{\n    if (!remap_active || remap_paused > 0)\n        return state;\n",
-           "static uint32_t apply_remap_keys(uint32_t state)\n{\n    if (!remap_active)\n        return state;\n"),
-          ("static void input_task(void *arg)\n{",
-          """void rg_input_set_turbo(rg_key_t key, bool enabled)
-          {
-              if (enabled)
-                  turbo_keys |= key;
-              else
-                  turbo_keys &= ~(uint32_t)key;
-          }
-
-          bool rg_input_get_turbo(rg_key_t key)
-          {
-              return (turbo_keys & key) != 0;
-          }
-
-          static uint32_t apply_remap(uint32_t state)
-          {
-              if (remap_paused > 0)
-                  return state;
-              state = apply_remap_keys(state);
-              uint32_t turbo = turbo_keys;
-              // While a turbo key is held it is released and pressed again about 12 times per second
-              if (turbo && (state & turbo) && ((rg_system_timer() / 40000) & 1))
-                  state &= ~turbo;
-              return state;
-          }
-
-          static void input_task(void *arg)
-          {"""),
-          ])
-
-          # ---------------- rg_gui.c : menus ----------------
-          edit(RG + "rg_gui.c", [
-          ("static void button_remap_save(void)\n{",
-          """static void turbo_save(void)
-          {
-              uint32_t mask = (rg_input_get_turbo(RG_KEY_A) ? RG_KEY_A : 0) | (rg_input_get_turbo(RG_KEY_B) ? RG_KEY_B : 0);
-              if (mask)
-                  rg_settings_set_number(NS_FILE, "TurboKeys", mask);
-              else
-                  rg_settings_delete(NS_FILE, "TurboKeys");
-          }
-
-          static rg_gui_event_t turbo_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              rg_key_t key = (rg_key_t)option->arg;
-              bool on = rg_input_get_turbo(key);
-              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
-              {
-                  on = !on;
-                  rg_input_set_turbo(key, on);
-                  turbo_save();
-              }
-              strcpy(option->value, on ? "On" : "Off");
-              return RG_DIALOG_VOID;
-          }
-
-          static void button_test_draw(uint32_t state)
-          {
-              static const struct { const char *name; uint32_t key; } keys[8] = {
-                  {"UP", RG_KEY_UP}, {"DOWN", RG_KEY_DOWN}, {"LEFT", RG_KEY_LEFT}, {"RIGHT", RG_KEY_RIGHT},
-                  {"A", RG_KEY_A}, {"B", RG_KEY_B}, {"START", RG_KEY_START}, {"SELECT", RG_KEY_SELECT},
-              };
-              rg_gui_draw_rect(0, 0, RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, 0, 0, C_BLACK);
-              rg_gui_draw_text(RG_GUI_CENTER, 2, 0, "Button test", C_WHITE, C_BLACK, 0);
-              for (int i = 0; i < 8; ++i)
-              {
-                  bool down = (state & keys[i].key) != 0;
-                  int x = 6 + (i / 4) * 78;
-                  int y = 20 + (i % 4) * 18;
-                  rg_gui_draw_text(x, y, 70, keys[i].name, down ? C_BLACK : C_WHITE, down ? C_LIME : C_DIM_GRAY, RG_TEXT_ALIGN_CENTER);
-              }
-              rg_gui_draw_text(RG_GUI_CENTER, RG_SCREEN_HEIGHT - 18, 0, "SELECT+START = exit", C_GRAY, C_BLACK, 0);
-          }
-
-          static rg_gui_event_t button_test_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              if (event == RG_DIALOG_ENTER)
-              {
-                  rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
-                  uint32_t last = 0xFFFFFFFF;
-                  while (true)
-                  {
-                      uint32_t state = rg_input_read_gamepad();
-                      if (state & RG_KEY_MENU)
-                          break;
-                      if (state != last)
-                      {
-                          button_test_draw(state);
-                          last = state;
-                      }
-                      rg_task_delay(20);
-                  }
-                  rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
-                  return RG_DIALOG_REDRAW;
-              }
-              return RG_DIALOG_VOID;
-          }
-
-          static rg_gui_event_t turbo_test_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              if (event == RG_DIALOG_ENTER)
-              {
-                  const rg_gui_option_t options[] = {
-                      {RG_KEY_A, _("Turbo A"),     "-",  RG_DIALOG_FLAG_NORMAL, &turbo_opt_cb},
-                      {RG_KEY_B, _("Turbo B"),     "-",  RG_DIALOG_FLAG_NORMAL, &turbo_opt_cb},
-                      RG_DIALOG_SEPARATOR,
-                      {0,        _("Button test"), NULL, RG_DIALOG_FLAG_NORMAL, &button_test_cb},
-                      RG_DIALOG_END,
-                  };
-                  rg_gui_dialog(_("Turbo & test"), options, 0);
-              }
-              return RG_DIALOG_VOID;
-          }
-
-          #ifdef RG_SCREEN_PANEL_TWEAKS
-          static rg_gui_event_t panel_opt_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              static const char *const names[4][2] = {{"Off", "On"}, {"RGB", "BGR"}, {"Off", "On"}, {"Normal", "Alt"}};
-              int idx = (int)option->arg;
-              int value = rg_display_get_panel(idx);
-              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT)
-              {
-                  value = !value;
-                  rg_display_set_panel(idx, value);
-              }
-              strcpy(option->value, names[idx][value ? 1 : 0]);
-              return RG_DIALOG_VOID;
-          }
-
-          static rg_gui_event_t panel_fix_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              if (event == RG_DIALOG_ENTER)
-              {
-                  const rg_gui_option_t options[] = {
-                      {0, _("Flip 180"), "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
-                      {1, _("Colors"),   "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
-                      {2, _("Invert"),   "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
-                      {3, _("Gamma"),    "-", RG_DIALOG_FLAG_NORMAL, &panel_opt_cb},
-                      RG_DIALOG_END,
-                  };
-                  rg_gui_dialog(_("Screen fixes"), options, 0);
-              }
-              return RG_DIALOG_VOID;
-          }
-          #endif
-
-          static void button_remap_save(void)
-          {"""),
-          ("        rg_input_reset_remap();\n        rg_settings_delete(NS_FILE, \"ButtonMap\");\n",
-           "        rg_input_reset_remap();\n        rg_input_set_turbo(RG_KEY_A, false);\n        rg_input_set_turbo(RG_KEY_B, false);\n        rg_settings_delete(NS_FILE, \"ButtonMap\");\n        rg_settings_delete(NS_FILE, \"TurboKeys\");\n"),
-          ("        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n",
-           "        {0, _(\"Buttons\"),       NULL, RG_DIALOG_FLAG_NORMAL, &button_remap_cb},\n        {0, _(\"Turbo & test\"),  NULL, RG_DIALOG_FLAG_NORMAL, &turbo_test_cb},\n        #ifdef RG_SCREEN_PANEL_TWEAKS\n        {0, _(\"Screen fixes\"),  NULL, RG_DIALOG_FLAG_NORMAL, &panel_fix_cb},\n        #endif\n"),
-          ("        {0, _(\"Language\"),      \"-\", RG_DIALOG_FLAG_NORMAL, &language_cb},\n",
-           "        {0, _(\"Language\"),      \"-\", RG_DIALOG_FLAG_NORMAL, &language_cb},\n        #ifdef RG_SCREEN_PANEL_TWEAKS\n        {0, _(\"Screen fixes\"),  NULL, RG_DIALOG_FLAG_NORMAL, &panel_fix_cb},\n        #endif\n"),
-          ])
-          print("features patch applied")
-          EOF_FEATURES
-          cat > /tmp/patches/keyboard_patch.py <<'EOF_KEYBOARD'
-          from pathlib import Path
-
-          p = Path("components/retro-go/rg_gui.c")
-          s = p.read_text()
-
-          # Small screens (e.g. 160x128 ST7735): stock keyboard uses key_height=20 and
-          # leaves 40px under the pad. That pushes the input box off-screen and makes
-          # each key ~12px wide, so letters are unreadable. Also force high-contrast
-          # black/white/yellow so NES/SNES game pixels behind the menu cannot wash out text.
-
-          old = (
-              "void rg_gui_draw_input_screen(const char *title, const char *message, const char *input_buffer,\n"
-              "                              const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
-              "{\n"
-              "    const int key_width = gui.screen_width / 10 - 4;\n"
-              "    const int key_height = 20;\n"
-              "    const int keyboard_width = current_layout->columns * key_width;\n"
-              "    const int keyboard_height = current_layout->rows * key_height;\n"
-              "    const int keyboard_x = (gui.screen_width - keyboard_width) / 2;\n"
-              "    const int keyboard_y = gui.screen_height - keyboard_height - 40;\n"
-              "    const int input_box_height = 30;\n"
-              "    const int input_box_y = keyboard_y - input_box_height - 10;\n"
-              "    char text_buffer[200];\n"
-          )
-          new = (
-              "void rg_gui_draw_input_screen(const char *title, const char *message, const char *input_buffer,\n"
-              "                              const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
-              "{\n"
-              "    // Adaptive layout for tiny screens (ST7735 160x128)\n"
-              "    const int small = (gui.screen_width < 200 || gui.screen_height < 160);\n"
-              "    const int key_width = small ? (gui.screen_width / 10 - 1) : (gui.screen_width / 10 - 4);\n"
-              "    const int key_height = small ? 14 : 20;\n"
-              "    const int keyboard_width = current_layout->columns * key_width;\n"
-              "    const int keyboard_height = current_layout->rows * key_height;\n"
-              "    const int keyboard_x = (gui.screen_width - keyboard_width) / 2;\n"
-              "    const int footer = small ? 12 : 40;\n"
-              "    const int keyboard_y = gui.screen_height - keyboard_height - footer;\n"
-              "    const int input_box_height = small ? 16 : 30;\n"
-              "    const int gap = small ? 2 : 10;\n"
-              "    const int input_box_y = RG_MAX(keyboard_y - input_box_height - gap, small ? 18 : 40);\n"
-              "    char text_buffer[200];\n"
-          )
-          assert old in s, "draw_input_screen layout block not found"
-          s = s.replace(old, new, 1)
-
-          old = (
-              "void rg_gui_draw_virtual_keyboard(int x_pos, int y_pos, const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
-              "{\n"
-              "    const int key_width = gui.screen_width / 10 - 4;\n"
-              "    const int key_height = 20;\n"
-              "    const int keyboard_width = current_layout->columns * key_width;\n"
-              "    const int keyboard_height = current_layout->rows * key_height;\n"
-              "    const int keyboard_x = get_horizontal_position(x_pos, keyboard_width);\n"
-              "    const int keyboard_y = get_vertical_position(y_pos, keyboard_height);\n"
-              "    const char *layout_ptr = current_layout->layout;\n"
-          )
-          new = (
-              "void rg_gui_draw_virtual_keyboard(int x_pos, int y_pos, const rg_keyboard_layout_t *current_layout, int cursor_pos, bool partial_redraw)\n"
-              "{\n"
-              "    const int small = (gui.screen_width < 200 || gui.screen_height < 160);\n"
-              "    const int key_width = small ? (gui.screen_width / 10 - 1) : (gui.screen_width / 10 - 4);\n"
-              "    const int key_height = small ? 14 : 20;\n"
-              "    const int keyboard_width = current_layout->columns * key_width;\n"
-              "    const int keyboard_height = current_layout->rows * key_height;\n"
-              "    const int keyboard_x = get_horizontal_position(x_pos, keyboard_width);\n"
-              "    const int keyboard_y = get_vertical_position(y_pos, keyboard_height);\n"
-              "    const char *layout_ptr = current_layout->layout;\n"
-          )
-          assert old in s, "draw_virtual_keyboard layout block not found"
-          s = s.replace(old, new, 1)
-
-          # Force full black clear on every draw for small screens (game pixels wash out navy theme)
-          old = (
-              "if (!partial_redraw)\n"
-              "    {\n"
-              "        // Draw keyboard container with same border style as dialog\n"
-              "        rg_gui_draw_rect(keyboard_x - 2, keyboard_y - 2, keyboard_width + 4, keyboard_height + 4, 2,\n"
-              "            gui.style.box_border, gui.style.box_background);\n"
-              "    }\n"
-          )
-          new = (
-              "if (!partial_redraw || (gui.screen_width < 200 || gui.screen_height < 160))\n"
-              "    {\n"
-              "        // Solid black backdrop on tiny screens so NES/SNES pixels cannot show through\n"
-              "        if (gui.screen_width < 200 || gui.screen_height < 160)\n"
-              "            rg_gui_draw_rect(0, 0, gui.screen_width, gui.screen_height, 0, C_NONE, C_BLACK);\n"
-              "        // Draw keyboard container with same border style as dialog\n"
-              "        rg_gui_draw_rect(keyboard_x - 2, keyboard_y - 2, keyboard_width + 4, keyboard_height + 4, 2,\n"
-              "            C_WHITE, C_BLACK);\n"
-              "    }\n"
-          )
-          assert old in s, "keyboard container block not found"
-          s = s.replace(old, new, 1)
-
-          # High-contrast key colors (selected = yellow bg / black text, normal = black bg / white text)
-          old = (
-              "bool is_selected = (cursor_pos == key_idx);\n"
-              "            // Use same color scheme as dialog items\n"
-              "            rg_color_t bg_color = is_selected ? gui.style.item_standard : gui.style.box_background;\n"
-              "            rg_color_t fg_color = is_selected ? gui.style.box_background : gui.style.item_standard;\n"
-              "            rg_color_t border_color = is_selected ? gui.style.item_standard : gui.style.box_border;\n"
-          )
-          new = (
-              "bool is_selected = (cursor_pos == key_idx);\n"
-              "            // High-contrast on tiny screens; theme colors on larger displays\n"
-              "            const int small_kb = (gui.screen_width < 200 || gui.screen_height < 160);\n"
-              "            rg_color_t bg_color, fg_color, border_color;\n"
-              "            if (small_kb) {\n"
-              "                bg_color = is_selected ? C_YELLOW : C_BLACK;\n"
-              "                fg_color = is_selected ? C_BLACK : C_WHITE;\n"
-              "                border_color = is_selected ? C_YELLOW : C_WHITE;\n"
-              "            } else {\n"
-              "                bg_color = is_selected ? gui.style.item_standard : gui.style.box_background;\n"
-              "                fg_color = is_selected ? gui.style.box_background : gui.style.item_standard;\n"
-              "                border_color = is_selected ? gui.style.item_standard : gui.style.box_border;\n"
-              "            }\n"
-          )
-          assert old in s, "key color block not found"
-          s = s.replace(old, new, 1)
-
-          old = (
-              "// Draw key with same border style as dialog\n"
-              "            rg_gui_draw_rect(x + 1, y + 1, key_width - 2, key_height - 2, 1, border_color, bg_color);\n"
-              "\n"
-              "            // Draw key character\n"
-              "            char key_str[5] = {0, 0, 0, 0, 0};\n"
-              "            int key = rg_utf8_decode(&layout_ptr);\n"
-              "            if (key == ' ')\n"
-              "                strcpy(key_str, \"SP\");\n"
-              "            else\n"
-              "                rg_utf8_encode(key_str, key);\n"
-              "\n"
-              "            rg_gui_draw_text(x + 2, y + 2, key_width - 4, key_str, fg_color, bg_color, RG_TEXT_ALIGN_CENTER);\n"
-          )
-          new = (
-              "// Draw key with same border style as dialog\n"
-              "            const int pad = (key_width < 14) ? 0 : 1;\n"
-              "            rg_gui_draw_rect(x + pad, y + pad, key_width - pad * 2, key_height - pad * 2, 1, border_color, bg_color);\n"
-              "\n"
-              "            // Draw key character (no padding on tiny keys so the glyph fits)\n"
-              "            char key_str[5] = {0, 0, 0, 0, 0};\n"
-              "            int key = rg_utf8_decode(&layout_ptr);\n"
-              "            if (key == ' ')\n"
-              "                strcpy(key_str, \"SP\");\n"
-              "            else\n"
-              "                rg_utf8_encode(key_str, key);\n"
-              "\n"
-              "            rg_gui_draw_text(x + pad, y + pad, key_width - pad * 2, key_str, fg_color, bg_color,\n"
-              "                             RG_TEXT_ALIGN_CENTER | RG_TEXT_NO_PADDING);\n"
-          )
-          assert old in s, "key draw block not found"
-          s = s.replace(old, new, 1)
-
-          old = (
-              "snprintf(text_buffer, sizeof(text_buffer), \"A=Type  B=Backspace  SELECT=%3s  START=OK  MENU/OPT=Cancel\", current_layout->label);\n"
-              "        rg_gui_draw_text(0, gui.screen_height - 15, gui.screen_width, text_buffer, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
-          )
-          new = (
-              "if (small)\n"
-              "            snprintf(text_buffer, sizeof(text_buffer), \"A type  B del  SEL=%s  START ok\", current_layout->label);\n"
-              "        else\n"
-              "            snprintf(text_buffer, sizeof(text_buffer), \"A=Type  B=Backspace  SELECT=%3s  START=OK  MENU/OPT=Cancel\", current_layout->label);\n"
-              "        rg_gui_draw_text(0, gui.screen_height - (small ? 11 : 15), gui.screen_width, text_buffer,\n"
-              "                         small ? C_WHITE : gui.style.item_message,\n"
-              "                         small ? C_BLACK : gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
-          )
-          assert old in s, "instructions line not found"
-          s = s.replace(old, new, 1)
-
-          old = (
-              "if (title)\n"
-              "            rg_gui_draw_text(0, 10, gui.screen_width, title, gui.style.box_header, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
-              "\n"
-              "        // Draw message similar to dialog message\n"
-              "        if (message)\n"
-              "            rg_gui_draw_text(0, title ? 35 : 10, gui.screen_width, message, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
-          )
-          new = (
-              "if (title)\n"
-              "            rg_gui_draw_text(0, small ? 1 : 10, gui.screen_width, title,\n"
-              "                             small ? C_YELLOW : gui.style.box_header,\n"
-              "                             small ? C_BLACK : gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
-              "\n"
-              "        // Draw message similar to dialog message (skip on tiny screens to save space)\n"
-              "        if (message && !small)\n"
-              "            rg_gui_draw_text(0, title ? 35 : 10, gui.screen_width, message, gui.style.item_message, gui.style.box_background, RG_TEXT_ALIGN_CENTER);\n"
-          )
-          assert old in s, "title/message block not found"
-          s = s.replace(old, new, 1)
-
-          # High-contrast input box on small screens
-          old = (
-              "// Draw input box with same styling as dialog\n"
-              "        rg_gui_draw_rect(keyboard_x, input_box_y, keyboard_width, input_box_height, 2, gui.style.box_border, C_WHITE);\n"
-          )
-          new = (
-              "// Draw input box with same styling as dialog (high-contrast on tiny screens)\n"
-              "        rg_gui_draw_rect(keyboard_x, input_box_y, keyboard_width, input_box_height, 2,\n"
-              "                         small ? C_WHITE : gui.style.box_border, C_WHITE);\n"
-          )
-          assert old in s, "input box rect not found"
-          s = s.replace(old, new, 1)
-
-          p.write_text(s)
-          print("keyboard patch applied (small-screen + high-contrast)")
-          EOF_KEYBOARD
-          cat > /tmp/patches/rg_cheats.c <<'EOF_CHEATS_C'
-          // Cheat codes. Added by the ESP32-S3 + ST7735 patch.
-          // Game menu > Cheats: add codes with the on-screen keyboard, switch each one On/Off. They are saved per game.
-          //   Game Boy / Game Boy Color : GameShark codes, 8 digits, like 01FF2DD0 (only codes starting with 01)
-          //   NES                       : RAM codes AAAA:VV, like 075A:09 (not Game Genie letters)
-          //   SNES                      : Pro Action Replay codes, 8 digits, like 7E0DBE05
-          //   SMS / GG / Coleco         : RAM codes AAAA:VV, like C010:09
-          //   Genesis / Mega Drive     : RAM codes FFxxxx:VV or xxxx:VV
-          #include "rg_system.h"
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <strings.h>
-
-          #define CHEAT_MAX  24
-          #define CHEAT_DIR  RG_BASE_PATH "/cheats"
-
-          enum { KIND_NONE = 0, KIND_GB, KIND_NES, KIND_SNES, KIND_SMS, KIND_GEN, KIND_PCE, KIND_LYNX, KIND_MSX };
-
-          typedef struct
-          {
-              char code[20];
-              char name[22];
-              int addr;
-              int value;
-              bool enabled;
-          } cheat_t;
-
-          static cheat_t cheats[CHEAT_MAX];
-          static int cheat_count = 0;
-          static int cheat_active = 0;
-          static int cheat_kind = KIND_NONE;
-          static bool cheat_loaded = false;
-
-          // ---------------------------------------------------------------- code parsing
-          static int hex_value(char c)
-          {
-              if (c >= '0' && c <= '9')
-                  return c - '0';
-              if (c >= 'a' && c <= 'f')
-                  return c - 'a' + 10;
-              if (c >= 'A' && c <= 'F')
-                  return c - 'A' + 10;
-              return -1;
-          }
-
-          static const char *cheat_format_help(int kind)
-          {
-              switch (kind)
-              {
-              case KIND_GB:
-                  return "Game Boy: GameShark code, 8 digits, like 01FF2DD0. Only codes that start with 01 work.";
-              case KIND_NES:
-                  return "NES: RAM code AAAA:VV, like 075A:09. Game Genie letter codes do not work.";
-              case KIND_SNES:
-                  return "SNES: Pro Action Replay code, 8 digits, like 7E0DBE05. Only RAM codes (7E or 7F) work.";
-              case KIND_SMS:
-                  return "SMS/GG: RAM code AAAA:VV, like C010:09 (system RAM C000-DFFF).";
-              case KIND_GEN:
-                  return "Genesis: RAM code FFxxxx:VV or xxxx:VV, like FF0010:09 (64K system RAM).";
-              case KIND_PCE:
-                  return "PC Engine: RAM code AAAA:VV, like F010:09 (work RAM F000-FFFF).";
-              case KIND_LYNX:
-                  return "Lynx: RAM code AAAA:VV, like 0001:09 (64K address space).";
-              case KIND_MSX:
-                  return "MSX: RAM code AAAA:VV, like C000:09 (mapped Z80 address).";
-              default:
-                  return "Cheats work on GB, NES, SNES, SMS/GG/Coleco, Genesis, PCE, Lynx, MSX. Not DOOM or Game & Watch.";
-              }
-          }
-
-          // Returns NULL when the code is fine, otherwise a short error text.
-          static const char *cheat_parse(const char *text, int kind, int *addr, int *value, char *norm, size_t norm_size)
-          {
-              int d[16], n = 0;
-              for (const char *p = text; *p; ++p)
-              {
-                  if (*p == ' ' || *p == '-' || *p == ':' || *p == '.' || *p == ',')
-                      continue;
-                  int v = hex_value(*p);
-                  if (v < 0)
-                      return "That code has letters or symbols that are not hex digits (0-9, A-F).";
-                  if (n >= 16)
-                      return "That code is too long.";
-                  d[n++] = v;
-              }
-              if (kind == KIND_GB)
-              {
-                  if (n != 8)
-                      return "Game Boy codes need exactly 8 digits.";
-                  if (d[0] != 0 || d[1] != 1)
-                      return "Only GameShark codes that start with 01 are supported.";
-                  *value = d[2] * 16 + d[3];
-                  *addr = (d[6] * 16 + d[7]) * 256 + d[4] * 16 + d[5];
-                  if (*addr < 0x8000)
-                      return "That code changes the game ROM, which is not supported.";
-                  snprintf(norm, norm_size, "01%02X%02X%02X", *value, *addr & 0xFF, *addr >> 8);
-                  return NULL;
-              }
-              if (kind == KIND_NES)
-              {
-                  if (n != 6)
-                      return "NES codes look like AAAA:VV (6 digits).";
-                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
-                  *value = d[4] * 16 + d[5];
-                  if (!(*addr < 0x0800 || (*addr >= 0x6000 && *addr < 0x8000)))
-                      return "Only NES RAM addresses (0000-07FF or 6000-7FFF) are supported.";
-                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
-                  return NULL;
-              }
-              if (kind == KIND_SNES)
-              {
-                  if (n != 8)
-                      return "SNES codes need exactly 8 digits.";
-                  *addr = 0;
-                  for (int i = 0; i < 6; ++i)
-                      *addr = *addr * 16 + d[i];
-                  *value = d[6] * 16 + d[7];
-                  if (*addr < 0x7E0000 || *addr > 0x7FFFFF)
-                      return "Only SNES RAM codes (starting with 7E or 7F) are supported.";
-                  snprintf(norm, norm_size, "%06X%02X", *addr, *value);
-                  return NULL;
-              }
-              if (kind == KIND_SMS)
-              {
-                  if (n != 6)
-                      return "SMS/GG codes look like AAAA:VV (6 digits).";
-                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
-                  *value = d[4] * 16 + d[5];
-                  if (!((*addr >= 0xC000 && *addr <= 0xDFFF) || *addr < 0x2000))
-                      return "Only SMS/GG RAM (C000-DFFF) is supported.";
-                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
-                  return NULL;
-              }
-              if (kind == KIND_GEN)
-              {
-                  if (n == 8)
-                  {
-                      *addr = 0;
-                      for (int i = 0; i < 6; ++i)
-                          *addr = *addr * 16 + d[i];
-                      *value = d[6] * 16 + d[7];
-                      if (*addr >= 0xFF0000)
-                          *addr &= 0xFFFF;
-                      else if (*addr > 0xFFFF)
-                          return "Genesis RAM codes use FFxxxx:VV or xxxx:VV.";
-                  }
-                  else if (n == 6)
-                  {
-                      *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
-                      *value = d[4] * 16 + d[5];
-                  }
-                  else
-                      return "Genesis codes look like FFxxxx:VV or xxxx:VV.";
-                  if (*addr < 0 || *addr > 0xFFFF)
-                      return "Genesis RAM is only 64KB (0000-FFFF).";
-                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
-                  return NULL;
-              }
-              if (kind == KIND_PCE)
-              {
-                  if (n != 6)
-                      return "PC Engine codes look like AAAA:VV (6 digits).";
-                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
-                  *value = d[4] * 16 + d[5];
-                  // Work RAM is 8KB at F000-FFFF (also accept 0000-1FFF offset)
-                  if (!((*addr >= 0xF000 && *addr <= 0xFFFF) || *addr < 0x2000))
-                      return "Only PCE work RAM (F000-FFFF) is supported.";
-                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
-                  return NULL;
-              }
-              if (kind == KIND_LYNX || kind == KIND_MSX)
-              {
-                  if (n != 6)
-                      return "Codes look like AAAA:VV (6 digits).";
-                  *addr = d[0] * 4096 + d[1] * 256 + d[2] * 16 + d[3];
-                  *value = d[4] * 16 + d[5];
-                  if (*addr < 0 || *addr > 0xFFFF)
-                      return "Address must be 0000-FFFF.";
-                  snprintf(norm, norm_size, "%04X:%02X", *addr, *value);
-                  return NULL;
-              }
-              return "Cheats are not available for this console.";
-          }
-
-          // ---------------------------------------------------------------- storage
-          static int cheat_kind_for_rom(void)
-          {
-              const rg_app_t *app = rg_system_get_app();
-              if (!app || app->isLauncher || !app->romPath || !app->romPath[0])
-                  return KIND_NONE;
-              const char *ns = app->configNs ? app->configNs : "";
-              if (strcasecmp(ns, "gb") == 0 || strcasecmp(ns, "gbc") == 0)
-                  return KIND_GB;
-              if (strcasecmp(ns, "nes") == 0)
-                  return KIND_NES;
-              if (strcasecmp(ns, "snes") == 0)
-                  return KIND_SNES;
-              if (strcasecmp(ns, "sms") == 0 || strcasecmp(ns, "gg") == 0 || strcasecmp(ns, "col") == 0)
-                  return KIND_SMS;
-              if (strcasecmp(ns, "md") == 0)
-                  return KIND_GEN;
-              if (strcasecmp(ns, "pce") == 0)
-                  return KIND_PCE;
-              if (strcasecmp(ns, "lnx") == 0)
-                  return KIND_LYNX;
-              if (strcasecmp(ns, "msx") == 0)
-                  return KIND_MSX;
-              const char *ext = rg_extension(app->romPath);
-              if (!ext)
-                  return KIND_NONE;
-              if (strcasecmp(ext, "gb") == 0 || strcasecmp(ext, "gbc") == 0)
-                  return KIND_GB;
-              if (strcasecmp(ext, "nes") == 0 || strcasecmp(ext, "fds") == 0 || strcasecmp(ext, "fc") == 0)
-                  return KIND_NES;
-              if (strcasecmp(ext, "sfc") == 0 || strcasecmp(ext, "smc") == 0)
-                  return KIND_SNES;
-              if (strcasecmp(ext, "sms") == 0 || strcasecmp(ext, "gg") == 0 || strcasecmp(ext, "sg") == 0 || strcasecmp(ext, "col") == 0)
-                  return KIND_SMS;
-              if (strcasecmp(ext, "md") == 0 || strcasecmp(ext, "gen") == 0 || strcasecmp(ext, "smd") == 0)
-                  return KIND_GEN;
-              if (strcasecmp(ext, "pce") == 0 || strcasecmp(ext, "sgx") == 0)
-                  return KIND_PCE;
-              if (strcasecmp(ext, "lnx") == 0)
-                  return KIND_LYNX;
-              if (strcasecmp(ext, "mx1") == 0 || strcasecmp(ext, "mx2") == 0 || strcasecmp(ext, "rom") == 0 || strcasecmp(ext, "dsk") == 0 || strcasecmp(ext, "cas") == 0)
-                  return KIND_MSX;
-              return KIND_NONE;
-          }
-
-          static bool cheat_file_path(char *out, size_t size)
-          {
-              const rg_app_t *app = rg_system_get_app();
-              if (!app || !app->romPath || !app->romPath[0])
-                  return false;
-              snprintf(out, size, "%s/%s.cht", CHEAT_DIR, rg_basename(app->romPath));
-              return true;
-          }
-
-          static void cheat_recount(void)
-          {
-              cheat_active = 0;
-              for (int i = 0; i < cheat_count; ++i)
-                  cheat_active += cheats[i].enabled ? 1 : 0;
-          }
-
-          static void cheat_save(void)
-          {
-              char path[RG_PATH_MAX];
-              if (!cheat_file_path(path, sizeof(path)))
-                  return;
-              rg_storage_mkdir(CHEAT_DIR);
-              if (cheat_count == 0)
-              {
-                  remove(path);
-                  return;
-              }
-              FILE *fp = fopen(path, "wb");
-              if (!fp)
-                  return;
-              for (int i = 0; i < cheat_count; ++i)
-                  fprintf(fp, "%d,%s,%s\n", cheats[i].enabled ? 1 : 0, cheats[i].code, cheats[i].name);
-              fclose(fp);
-          }
-
-          static void cheat_load(void)
-          {
-              cheat_loaded = true;
-              cheat_count = 0;
-              cheat_active = 0;
-              cheat_kind = cheat_kind_for_rom();
-              if (cheat_kind == KIND_NONE)
-                  return;
-              char path[RG_PATH_MAX];
-              if (!cheat_file_path(path, sizeof(path)))
-                  return;
-              FILE *fp = fopen(path, "rb");
-              if (!fp)
-                  return;
-              char line[96];
-              while (cheat_count < CHEAT_MAX && fgets(line, sizeof(line), fp))
-              {
-                  size_t n = strlen(line);
-                  while (n && (line[n - 1] == '\n' || line[n - 1] == '\r'))
-                      line[--n] = 0;
-                  char *first = strchr(line, ',');
-                  if (!first)
-                      continue;
-                  char *second = strchr(first + 1, ',');
-                  if (!second)
-                      continue;
-                  *first = 0;
-                  *second = 0;
-                  cheat_t *c = &cheats[cheat_count];
-                  memset(c, 0, sizeof(*c));
-                  char norm[20];
-                  if (cheat_parse(first + 1, cheat_kind, &c->addr, &c->value, norm, sizeof(norm)) != NULL)
-                      continue;
-                  snprintf(c->code, sizeof(c->code), "%s", norm);
-                  snprintf(c->name, sizeof(c->name), "%s", second + 1);
-                  c->enabled = (line[0] == '1');
-                  cheat_count++;
-              }
-              fclose(fp);
-              cheat_recount();
-          }
-
-          // ---------------------------------------------------------------- per frame
-          void rg_cheats_tick(void)
-          {
-              if (!cheat_loaded)
-                  cheat_load();
-              if (cheat_active == 0)
-                  return;
-              const rg_app_t *app = rg_system_get_app();
-              if (!app || !app->handlers.memWrite)
-                  return;
-              for (int i = 0; i < cheat_count; ++i)
-              {
-                  if (cheats[i].enabled)
-                      app->handlers.memWrite(cheats[i].addr, cheats[i].value);
-              }
-          }
-
-          // ---------------------------------------------------------------- menu
-          static rg_gui_event_t cheat_toggle_cb(rg_gui_option_t *option, rg_gui_event_t event)
-          {
-              int i = (int)option->arg;
-              if (i < 0 || i >= cheat_count)
-                  return RG_DIALOG_VOID;
-              if (event == RG_DIALOG_PREV || event == RG_DIALOG_NEXT || event == RG_DIALOG_ENTER)
-              {
-                  cheats[i].enabled = !cheats[i].enabled;
-                  cheat_recount();
-                  cheat_save();
-              }
-              strcpy(option->value, cheats[i].enabled ? "On" : "Off");
-              return RG_DIALOG_VOID;
-          }
-
-          static void cheat_add(void)
-          {
-              if (cheat_count >= CHEAT_MAX)
-              {
-                  rg_gui_alert("Cheats", "The list is full. Delete a cheat first.");
-                  return;
-              }
-              char *typed = rg_gui_input_str("Cheat code", cheat_format_help(cheat_kind), "");
-              if (!typed || !typed[0])
-              {
-                  free(typed);
-                  return;
-              }
-              cheat_t c;
-              memset(&c, 0, sizeof(c));
-              char norm[20];
-              const char *error = cheat_parse(typed, cheat_kind, &c.addr, &c.value, norm, sizeof(norm));
-              free(typed);
-              if (error)
-              {
-                  rg_gui_alert("Bad code", error);
-                  return;
-              }
-              snprintf(c.code, sizeof(c.code), "%s", norm);
-              char *name = rg_gui_input_str("Cheat name", "Name (you can leave it empty):", "");
-              if (name && name[0])
-              {
-                  // keep the file format simple: no commas or line breaks in names
-                  for (char *p = name; *p; ++p)
-                      if (*p == ',' || *p == '\n' || *p == '\r')
-                          *p = ' ';
-                  snprintf(c.name, sizeof(c.name), "%s", name);
-              }
-              else
-                  snprintf(c.name, sizeof(c.name), "Cheat %d", cheat_count + 1);
-              free(name);
-              c.enabled = true;
-              cheats[cheat_count++] = c;
-              cheat_recount();
-              cheat_save();
-          }
-
-          static void cheat_delete(void)
-          {
-              rg_gui_option_t options[CHEAT_MAX + 1];
-              int n = 0;
-              for (int i = 0; i < cheat_count; ++i)
-                  options[n++] = (rg_gui_option_t){i + 1, cheats[i].name, cheats[i].code, RG_DIALOG_FLAG_NORMAL, NULL};
-              options[n++] = (rg_gui_option_t)RG_DIALOG_END;
-              int sel = (int)rg_gui_dialog("Delete which cheat?", options, 0);
-              if (sel < 1 || sel > cheat_count)
-                  return;
-              int i = sel - 1;
-              if (!rg_gui_confirm("Delete cheat", cheats[i].name, false))
-                  return;
-              for (int j = i; j < cheat_count - 1; ++j)
-                  cheats[j] = cheats[j + 1];
-              cheat_count--;
-              cheat_recount();
-              cheat_save();
-          }
-
-          void rg_cheats_menu(void)
-          {
-              if (!cheat_loaded)
-                  cheat_load();
-              if (cheat_kind == KIND_NONE)
-              {
-                  rg_gui_alert("Cheats", cheat_format_help(KIND_NONE));
-                  return;
-              }
-              while (true)
-              {
-                  rg_gui_option_t options[CHEAT_MAX + 6];
-                  int n = 0;
-                  for (int i = 0; i < cheat_count; ++i)
-                      options[n++] = (rg_gui_option_t){i, cheats[i].name, "-", RG_DIALOG_FLAG_NORMAL, &cheat_toggle_cb};
-                  if (cheat_count)
-                      options[n++] = (rg_gui_option_t)RG_DIALOG_SEPARATOR;
-                  options[n++] = (rg_gui_option_t){1000, "Add cheat", NULL, RG_DIALOG_FLAG_NORMAL, NULL};
-                  if (cheat_count)
-                      options[n++] = (rg_gui_option_t){1001, "Delete cheat", NULL, RG_DIALOG_FLAG_NORMAL, NULL};
-                  options[n++] = (rg_gui_option_t){1002, "Code help", NULL, RG_DIALOG_FLAG_NORMAL, NULL};
-                  options[n++] = (rg_gui_option_t)RG_DIALOG_END;
-
-                  int sel = (int)rg_gui_dialog("Cheats", options, 0);
-                  if (sel == 1000)
-                      cheat_add();
-                  else if (sel == 1001)
-                      cheat_delete();
-                  else if (sel == 1002)
-                      rg_gui_alert("Code help", cheat_format_help(cheat_kind));
-                  else if (sel == RG_DIALOG_CANCELLED)
-                      break;
-                  // a toggle row closes nothing: the dialog only returns for the rows above
-              }
-          }
-          EOF_CHEATS_C
-          cat > /tmp/patches/cheats_edits.py <<'EOF_CHEATS_PY'
-          from pathlib import Path
-
-          def edit(path, pairs):
-              p = Path(path)
-              s = p.read_text()
-              for old, new in pairs:
-                  assert s.count(old) == 1, (path, old[:70])
-                  s = s.replace(old, new, 1)
-              p.write_text(s)
-
-          RG = "components/retro-go/"
-          CORE = "retro-core/"
-          assert Path(RG + "rg_cheats.c").exists()
-
-          # engine hooks: once per frame, and the game menu
-          edit(RG + "rg_system.h", [("void rg_system_tick(int busyTime);\n",
-              "void rg_system_tick(int busyTime);\nvoid rg_cheats_tick(void); // applies the enabled cheats (rg_cheats.c)\nvoid rg_cheats_menu(void);\n")])
-          edit(RG + "rg_system.c", [("    statistics.ticks++;\n    // WDT_RELOAD(WDT_TIMEOUT);\n",
-              "    statistics.ticks++;\n    rg_cheats_tick();\n    // WDT_RELOAD(WDT_TIMEOUT);\n")])
-          edit(RG + "rg_gui.c", [
-           ('        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
-            '        {7600, _("Cheats"),          NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n'),
-           ('        case 6000: rg_gui_about_menu(); break;\n',
-            '        case 7600: rg_cheats_menu(); break;\n        case 6000: rg_gui_about_menu(); break;\n'),
-          ])
-
-
-          # the new file only gets a harmless-warning exemption, like the other optional extras
-          edit(RG + "CMakeLists.txt", [("    -O2\n)\n",
-           "    -O2\n)\nset_source_files_properties(rg_cheats.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n")])
-
-          # Game Boy / Game Boy Color: a small public "poke" in the core, then a memory handler in the main file
-          edit(CORE + "components/gnuboy/gnuboy.h", [("void gnuboy_set_pad(int);\n",
-              "void gnuboy_set_pad(int);\nvoid gnuboy_poke(unsigned addr, int value); // cheats: write one byte of RAM\n")])
-          edit(CORE + "components/gnuboy/gnuboy.c", [("void gnuboy_set_pad(int pad)\n{",
-              "void gnuboy_poke(unsigned addr, int value)\n{\n\tif (addr >= 0x8000 && addr <= 0xFFFF)\n\t\twriteb(addr, (byte)value);\n}\n\nvoid gnuboy_set_pad(int pad)\n{")])
-          edit(CORE + "main/main_gbc.c", [
-           ("    const rg_handlers_t handlers = {\n",
-            "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n"),
-          ])
-          # the handler function has to exist before gbc_main()
-          src = Path(CORE + "main/main_gbc.c").read_text()
-          marker = "void gbc_main(void)\n{"
-          assert src.count(marker) == 1
-          src = src.replace(marker, "static int cheat_mem_write(int addr, int value)\n{\n    gnuboy_poke((unsigned)addr, value);\n    return value;\n}\n\n" + marker, 1)
-          Path(CORE + "main/main_gbc.c").write_text(src)
-
-          # NES
-          src = Path(CORE + "main/main_nes.c").read_text()
-          marker = "void nes_main(void)\n{"
-          assert src.count(marker) == 1 and src.count("    const rg_handlers_t handlers = {\n") == 1
-          src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
-          src = src.replace(marker,
-              "static int cheat_mem_write(int addr, int value)\n{\n    if (addr < 0x0800 || (addr >= 0x6000 && addr < 0x8000))\n        mem_putbyte((uint32_t)addr, (uint8_t)value);\n    return value;\n}\n\n" + marker, 1)
-          if "<nes/mem.h>" not in src:
-              src = src.replace("#include <nofrendo.h>\n", "#include <nofrendo.h>\n#include <nes/mem.h>\n", 1)
-          Path(CORE + "main/main_nes.c").write_text(src)
-
-          # SNES
-          src = Path(CORE + "main/main_snes.c").read_text()
-          marker = "void snes_main(void)\n{"
-          assert src.count(marker) == 1 and src.count("    const rg_handlers_t handlers = {\n") == 1
-          src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
-          src = src.replace(marker,
-              "static int cheat_mem_write(int addr, int value)\n{\n    if (addr >= 0x7E0000 && addr < 0x7E0000 + 0x20000 && Memory.RAM)\n        Memory.RAM[addr - 0x7E0000] = (uint8_t)value;\n    return value;\n}\n\n" + marker, 1)
-          Path(CORE + "main/main_snes.c").write_text(src)
-
-          # SMS / Game Gear / Coleco (smsplus)
-          src = Path(CORE + "main/main_sms.c").read_text()
-          marker = "void sms_main(void)\n{"
-          assert src.count(marker) == 1 and src.count("    const rg_handlers_t handlers = {\n") == 1
-          src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
-          src = src.replace(marker,
-              "static int cheat_mem_write(int addr, int value)\n{\n"
-              "    // System RAM is 8KB at C000-DFFF (mirrored); sms.wram holds it\n"
-              "    if (sms.wram)\n"
-              "        sms.wram[addr & 0x1FFF] = (uint8)value;\n"
-              "    return value;\n"
-              "}\n\n" + marker, 1)
-          if '#include <smsplus.h>' in src and 'sms.h' not in src.split('sms_main')[0]:
-              src = src.replace('#include <smsplus.h>\n', '#include <smsplus.h>\n#include <sms.h>\n', 1)
-          Path(CORE + "main/main_sms.c").write_text(src)
-
-          # Genesis / Mega Drive (gwenesis) — separate app binary
-          gen_main = Path("gwenesis/main/main.c")
-          if gen_main.exists():
-              src = gen_main.read_text()
-              marker = None
-              for cand in ("void app_main(void)\n{", "void gwenesis_main(void)\n{", "void md_main(void)\n{"):
-                  if src.count(cand) == 1:
-                      marker = cand
-                      break
-              # Find handlers block near the end of init
-              if "    const rg_handlers_t handlers = {\n" in src and ".memWrite" not in src:
-                  src = src.replace("    const rg_handlers_t handlers = {\n",
-                                   "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
-                  # Insert cheat_mem_write before first function that defines handlers usage — before the handlers const
-                  insert_at = src.find("    const rg_handlers_t handlers = {\n")
-                  # find a good place: start of file after includes, or before handlers
-                  # Walk back to previous blank line function boundary
-                  fn = src.rfind("\n}", 0, insert_at)
-                  # simpler: inject just before the handlers line
-                  hook = (
-                      "static int cheat_mem_write(int addr, int value)\n"
-                      "{\n"
-                      "    extern unsigned char M68K_RAM[0x10000];\n"
-                      "    if (addr >= 0 && addr < 0x10000)\n"
-                      "        M68K_RAM[addr] = (unsigned char)value;\n"
-                      "    return value;\n"
-                      "}\n\n"
-                  )
-                  # place before "    const rg_handlers_t handlers"
-                  # but need file-scope — find the line and put before the function containing it
-                  # Search for "app = rg_system" function start
-                  app_init = src.find("    const rg_handlers_t handlers = {\n")
-                  # go back to previous \nvoid or \nint at column 0
-                  i = app_init
-                  while i > 0:
-                      if src[i] == '\n' and (src[i+1:i+5] == 'void' or src.startswith('\nint', i+1)):
-                          break
-                      i -= 1
-                  if i <= 0:
-                      i = app_init
-                  else:
-                      i = i + 1
-                  src = src[:i] + hook + src[i:]
-                  gen_main.write_text(src)
-                  print("gwenesis cheat hook applied")
-              else:
-                  print("gwenesis handlers already patched or not found")
-          else:
-              print("gwenesis/main/main.c not present in this tree")
-
-
-          # PC Engine (pce-go)
-          src = Path(CORE + "main/main_pce.c").read_text()
-          marker = "void pce_main(void)\n{"
-          if marker in src and ".memWrite" not in src:
-              src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
-              src = src.replace(marker,
-                  "static int cheat_mem_write(int addr, int value)\n"
-                  "{\n"
-                  "    if (PCE.RAM) {\n"
-                  "        int off = (addr >= 0xF000) ? (addr & 0x1FFF) : (addr & 0x1FFF);\n"
-                  "        PCE.RAM[off] = (uint8_t)value;\n"
-                  "    }\n"
-                  "    return value;\n"
-                  "}\n\n" + marker, 1)
-              if '#include <pce.h>' not in src and '#include <pce-go.h>' in src:
-                  src = src.replace('#include <pce-go.h>\n', '#include <pce-go.h>\n#include <pce.h>\n', 1)
-              Path(CORE + "main/main_pce.c").write_text(src)
-              print("pce cheat hook applied")
-          else:
-              print("pce cheat hook skipped")
-
-          # Atari Lynx (handy) — C++ main
-          lynx_path = Path(CORE + "main/main_lynx.cpp")
-          if lynx_path.exists():
-              src = lynx_path.read_text()
-              if ".memWrite" not in src and "const rg_handlers_t handlers" in src:
-                  src = src.replace("    const rg_handlers_t handlers = {\n", "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
-                  # Insert before lynx_main or first handlers usage
-                  for cand in ("void lynx_main(void)\n{", "extern \"C\" void lynx_main(void)\n{", "void lynx_main()\n{"):
-                      if cand in src:
-                          src = src.replace(cand,
-                              "static int cheat_mem_write(int addr, int value)\n"
-                              "{\n"
-                              "    if (lynx)\n"
-                              "        lynx->Poke_CPU((unsigned long)addr, (unsigned char)value);\n"
-                              "    return value;\n"
-                              "}\n\n" + cand, 1)
-                          break
-                  else:
-                      # inject before handlers const at file scope-ish
-                      insert_at = src.find("    const rg_handlers_t handlers = {\n")
-                      hook = (
-                          "static int cheat_mem_write(int addr, int value)\n"
-                          "{\n"
-                          "    if (lynx)\n"
-                          "        lynx->Poke_CPU((unsigned long)addr, (unsigned char)value);\n"
-                          "    return value;\n"
-                          "}\n\n"
-                      )
-                      # find enclosing function start
-                      i = insert_at
-                      while i > 0 and not (src[i] == '\n' and src[i+1:i+5] in ('void', 'exte', 'stat')):
-                          i -= 1
-                      if i > 0:
-                          i += 1
-                      src = src[:i] + hook + src[i:]
-                  lynx_path.write_text(src)
-                  print("lynx cheat hook applied")
-              else:
-                  print("lynx cheat hook skipped")
-          else:
-              print("main_lynx.cpp missing")
-
-          # MSX (fmsx) — separate app
-          msx_main = Path("fmsx/main/main.c")
-          if msx_main.exists():
-              src = msx_main.read_text()
-              if ".memWrite" not in src and "const rg_handlers_t handlers" in src:
-                  src = src.replace("    const rg_handlers_t handlers = {\n",
-                                   "    const rg_handlers_t handlers = {\n        .memWrite = &cheat_mem_write,\n", 1)
-                  insert_at = src.find("    const rg_handlers_t handlers = {\n")
-                  hook = (
-                      "static int cheat_mem_write(int addr, int value)\n"
-                      "{\n"
-                      "    /* fMSX: write through Z80 memory map */\n"
-                      "    extern void WrZ80(unsigned short Addr, unsigned char Value);\n"
-                      "    WrZ80((unsigned short)addr, (unsigned char)value);\n"
-                      "    return value;\n"
-                      "}\n\n"
-                  )
-                  i = insert_at
-                  while i > 0:
-                      if src[i] == '\n' and (src[i+1:i+5] == 'void' or src[i+1:i+5] == 'stat' or src[i+1:i+4] == 'int'):
-                          break
-                      i -= 1
-                  if i > 0:
-                      i += 1
-                  else:
-                      i = insert_at
-                  src = src[:i] + hook + src[i:]
-                  msx_main.write_text(src)
-                  print("msx cheat hook applied")
-              else:
-                  print("msx cheat hook skipped")
-          else:
-              print("fmsx/main/main.c missing")
-
-          print("cheats patch applied")
-          EOF_CHEATS_PY
-          cat > /tmp/patches/rg_ai.c <<'EOF_AI_C'
-          // In-game AI helper (NVIDIA API, e.g. Nemotron). Added by the ESP32-S3 + ST7735 patch.
-          // Setup: Wi-Fi is saved in the launcher (Options > Wi-Fi). The API key goes in the SD file retro-go/ai.txt
-          #include "rg_system.h"
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <strings.h>
-
-          #if defined(RG_ENABLE_NETWORKING) && (defined(ESP_PLATFORM) || defined(RG_AI_HOSTTEST))
-
-          #include <esp_http_client.h>
-          #include <esp_heap_caps.h>
-          #include <mbedtls/base64.h>
-          #include <freertos/FreeRTOS.h>
-          #include <freertos/task.h>
-          #include <cJSON.h>
-
-          #define AI_URL            "https://integrate.api.nvidia.com/v1/chat/completions"
-          #define AI_CONFIG_FILE    RG_BASE_PATH "/ai.txt"
-          #define AI_SHOT_FILE      RG_BASE_PATH "/ai_shot.png"
-          #define AI_DEFAULT_MODEL  "nvidia/nemotron-3-ultra-550b-a55b"
-          #define AI_DEFAULT_VISION "meta/llama-3.2-11b-vision-instruct"
-          #define AI_RESP_CAP       (48 * 1024)
-          #define AI_REPLY_CAP      2600
-          #define AI_WRAP_COLS      18
-          #define AI_MAX_LINES      200
-
-          typedef struct
-          {
-              char key[128];
-              char model[96];
-              char vision[96];
-          } ai_config_t;
-
-          typedef struct
-          {
-              const char *key;
-              char *body;
-              size_t body_len;
-              char *resp;
-              size_t resp_len;
-              size_t resp_cap;
-              int status;
-              int err;
-              volatile bool done;
-          } ai_req_t;
-
-          // ---------------------------------------------------------------- helpers
-          static bool ai_load_config(ai_config_t *cfg)
-          {
-              memset(cfg, 0, sizeof(*cfg));
-              snprintf(cfg->model, sizeof(cfg->model), "%s", AI_DEFAULT_MODEL);
-              snprintf(cfg->vision, sizeof(cfg->vision), "%s", AI_DEFAULT_VISION);
-              FILE *fp = fopen(AI_CONFIG_FILE, "rb");
-              if (!fp)
-                  return false;
-              char line[200];
-              while (fgets(line, sizeof(line), fp))
-              {
-                  char *s = line;
-                  while (*s == ' ' || *s == '\t')
-                      s++;
-                  size_t n = strlen(s);
-                  while (n && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t'))
-                      s[--n] = 0;
-                  if (!*s || *s == '#')
-                      continue;
-                  if (strncmp(s, "model=", 6) == 0)
-                      snprintf(cfg->model, sizeof(cfg->model), "%s", s + 6);
-                  else if (strncmp(s, "vision=", 7) == 0)
-                      snprintf(cfg->vision, sizeof(cfg->vision), "%s", s + 7);
-                  else if (strncmp(s, "key=", 4) == 0)
-                      snprintf(cfg->key, sizeof(cfg->key), "%s", s + 4);
-                  else if (!cfg->key[0])
-                      snprintf(cfg->key, sizeof(cfg->key), "%s", s);
-              }
-              fclose(fp);
-              return cfg->key[0] != 0;
-          }
-
-          static const char *ai_console_name(const char *path)
-          {
-              const char *ext = rg_extension(path);
-              if (!ext)
-                  return "retro console";
-              static const struct { const char *ext, *name; } map[] = {
-                  {"nes", "NES"}, {"fds", "Famicom Disk System"}, {"gb", "Game Boy"}, {"gbc", "Game Boy Color"},
-                  {"sfc", "Super Nintendo"}, {"smc", "Super Nintendo"}, {"sms", "Sega Master System"},
-                  {"gg", "Sega Game Gear"}, {"md", "Sega Mega Drive"}, {"gen", "Sega Mega Drive"}, {"smd", "Sega Mega Drive"},
-                  {"col", "ColecoVision"}, {"pce", "PC Engine"}, {"lnx", "Atari Lynx"}, {"wad", "DOOM"},
-                  {"gw", "Game & Watch"}, {"mx1", "MSX"}, {"mx2", "MSX"}, {"rom", "MSX"}, {"dsk", "MSX"}, {"cas", "MSX"},
-              };
-              for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i)
-              {
-                  if (strcasecmp(ext, map[i].ext) == 0)
-                      return map[i].name;
-              }
-              return "retro console";
-          }
-
-          // "Super_Mario_Land_(World)_[!].gb" -> "Super Mario Land"
-          static void ai_game_title(const char *path, char *out, size_t cap)
-          {
-              const char *base = rg_basename(path);
-              size_t o = 0;
-              int depth = 0;
-              for (const char *p = base; *p && o + 1 < cap; ++p)
-              {
-                  char c = *p;
-                  if (c == '(' || c == '[')
-                  {
-                      depth++;
-                      continue;
-                  }
-                  if (c == ')' || c == ']')
-                  {
-                      if (depth > 0)
-                          depth--;
-                      continue;
-                  }
-                  if (depth > 0)
-                      continue;
-                  if (c == '.' && strchr(p + 1, '.') == NULL)
-                      break; // file extension
-                  if (c == '_')
-                      c = ' ';
-                  if ((unsigned char)c < 0x20 || (unsigned char)c >= 0x80)
-                      continue;
-                  out[o++] = c;
-              }
-              while (o > 0 && out[o - 1] == ' ')
-                  o--;
-              out[o] = 0;
-              if (!out[0])
-                  snprintf(out, cap, "unknown game");
-          }
-
-          static size_t ai_json_escape(char *dst, size_t cap, const char *src)
-          {
-              size_t o = 0;
-              for (; *src && o + 8 < cap; ++src)
-              {
-                  unsigned char c = (unsigned char)*src;
-                  if (c == '"' || c == '\\')
-                  {
-                      dst[o++] = '\\';
-                      dst[o++] = (char)c;
-                  }
-                  else if (c == '\n')
-                  {
-                      dst[o++] = '\\';
-                      dst[o++] = 'n';
-                  }
-                  else if (c < 0x20)
-                      dst[o++] = ' ';
-                  else if (c >= 0x80)
-                      dst[o++] = '?';
-                  else
-                      dst[o++] = (char)c;
-              }
-              dst[o] = 0;
-              return o;
-          }
-
-          // Turn the model's text into plain ASCII that the small font can show
-          static void ai_sanitize(const char *in, char *out, size_t cap)
-          {
-              const char *think = strstr(in, "</think>");
-              if (think)
-                  in = think + 8;
-              size_t o = 0, n = strlen(in);
-              for (size_t i = 0; i < n && o + 4 < cap;)
-              {
-                  unsigned char c = (unsigned char)in[i];
-                  if (c < 0x80)
-                  {
-                      if (c == '\r')
-                      {
-                          i++;
-                          continue;
-                      }
-                      if (c == '\t')
-                          c = ' ';
-                      if (c == '*' || c == '`' || c == '#')
-                      {
-                          i++;
-                          continue;
-                      }
-                      out[o++] = (char)c;
-                      i++;
-                      continue;
-                  }
-                  int len = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
-                  if (c == 0xE2 && i + 2 < n && (unsigned char)in[i + 1] == 0x80)
-                  {
-                      unsigned char c2 = (unsigned char)in[i + 2];
-                      if (c2 == 0x98 || c2 == 0x99)
-                          out[o++] = '\'';
-                      else if (c2 == 0x9C || c2 == 0x9D)
-                          out[o++] = '"';
-                      else if (c2 == 0x93 || c2 == 0x94 || c2 == 0xA2)
-                          out[o++] = '-';
-                      else if (c2 == 0xA6)
-                      {
-                          out[o++] = '.';
-                          out[o++] = '.';
-                          out[o++] = '.';
-                      }
-                  }
-                  else if (c == 0xC2 && i + 1 < n && (unsigned char)in[i + 1] == 0xA0)
-                      out[o++] = ' ';
-                  i += len;
-              }
-              out[o] = 0;
-              // trim leading whitespace/newlines
-              size_t lead = 0;
-              while (out[lead] == ' ' || out[lead] == '\n')
-                  lead++;
-              if (lead)
-                  memmove(out, out + lead, o - lead + 1);
-          }
-
-          // Break text into lines of at most `cols` characters. Lines point into `out`.
-          static int ai_wrap(const char *src, char *out, size_t cap, char **lines, int max_lines, int cols)
-          {
-              size_t o = 0;
-              int n = 0, col = 0, last_space = -1;
-              lines[n++] = out;
-              for (const char *p = src; *p && o + 3 < cap && n < max_lines; ++p)
-              {
-                  char c = *p;
-                  if (c == '\n')
-                  {
-                      out[o++] = 0;
-                      lines[n++] = out + o;
-                      col = 0;
-                      last_space = -1;
-                      continue;
-                  }
-                  if (c == ' ' && col == 0)
-                      continue;
-                  out[o++] = c;
-                  col++;
-                  if (c == ' ')
-                      last_space = (int)o - 1;
-                  if (col > cols)
-                  {
-                      if (last_space >= 0)
-                      {
-                          out[last_space] = 0;
-                          lines[n++] = out + last_space + 1;
-                          col = (int)o - (last_space + 1);
-                          last_space = -1;
-                      }
-                      else
-                      {
-                          char ch = out[o - 1];
-                          out[o - 1] = 0;
-                          out[o++] = ch;
-                          lines[n++] = out + (o - 1);
-                          col = 1;
-                      }
-                  }
-              }
-              out[o] = 0;
-              return n;
-          }
-
-          // ---------------------------------------------------------------- reply viewer
-          static void ai_viewer(const char *title, const char *text, bool is_error)
-          {
-              char *wrapped = rg_alloc(strlen(text) * 2 + 64, MEM_SLOW);
-              char **lines = rg_alloc(sizeof(char *) * AI_MAX_LINES, MEM_SLOW);
-              if (!wrapped || !lines)
-              {
-                  free(wrapped);
-                  free(lines);
-                  rg_gui_alert(title, text);
-                  return;
-              }
-              int count = ai_wrap(text, wrapped, strlen(text) * 2 + 64, lines, AI_MAX_LINES, AI_WRAP_COLS);
-              const int line_h = 11, rows = (RG_SCREEN_HEIGHT - 30) / line_h;
-              int top = 0;
-              bool redraw = true;
-              rg_input_pause_remap(true);
-              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
-              while (true)
-              {
-                  if (redraw)
-                  {
-                      rg_gui_draw_rect(0, 0, RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, 0, 0, C_BLACK);
-                      rg_gui_draw_text(4, 2, RG_SCREEN_WIDTH - 8, title, is_error ? C_RED : C_LIME, C_BLACK, 0);
-                      for (int r = 0; r < rows && top + r < count; ++r)
-                          rg_gui_draw_text(4, 16 + r * line_h, RG_SCREEN_WIDTH - 8, lines[top + r], C_WHITE, C_BLACK, 0);
-                      rg_gui_draw_text(4, RG_SCREEN_HEIGHT - 12, RG_SCREEN_WIDTH - 8,
-                                       count > rows ? "UP/DOWN scroll  B exit" : "B = exit", C_GRAY, C_BLACK, 0);
-                      redraw = false;
-                  }
-                  uint32_t keys = rg_input_read_gamepad();
-                  if (keys & (RG_KEY_B | RG_KEY_A | RG_KEY_MENU))
-                      break;
-                  if ((keys & RG_KEY_DOWN) && top + rows < count)
-                  {
-                      top++;
-                      redraw = true;
-                  }
-                  else if ((keys & RG_KEY_UP) && top > 0)
-                  {
-                      top--;
-                      redraw = true;
-                  }
-                  else if ((keys & RG_KEY_RIGHT) && top + rows < count)
-                  {
-                      top = RG_MIN(top + rows, count - rows);
-                      redraw = true;
-                  }
-                  else if ((keys & RG_KEY_LEFT) && top > 0)
-                  {
-                      top = RG_MAX(top - rows, 0);
-                      redraw = true;
-                  }
-                  rg_task_delay(redraw ? 110 : 30);
-              }
-              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
-              rg_input_pause_remap(false);
-              free(wrapped);
-              free(lines);
-          }
-
-          // ---------------------------------------------------------------- network
-          static bool ai_connect(void)
-          {
-              if (!rg_network_init())
-              {
-                  rg_gui_alert("AI helper", "Wi-Fi is not available in this build.");
-                  return false;
-              }
-              if (rg_network_get_info().state == RG_NETWORK_CONNECTED)
-                  return true;
-
-              int slot = (int)rg_settings_get_number(NS_WIFI, "Slot", 0);
-              rg_wifi_config_t config = {0};
-              if (!rg_network_wifi_read_config(slot, &config) || !config.ssid[0])
-              {
-                  rg_gui_alert("No Wi-Fi saved", "Open the launcher, then Options > Wi-Fi, and save your network first.");
-                  return false;
-              }
-              rg_gui_draw_message("Connecting Wi-Fi...");
-              rg_network_wifi_stop();
-              rg_network_wifi_set_config(&config);
-              if (!rg_network_wifi_start())
-              {
-                  rg_gui_alert("AI helper", "Could not start Wi-Fi.");
-                  return false;
-              }
-              int64_t timeout = rg_system_timer() + 20 * 1000000;
-              while (rg_network_get_info().state != RG_NETWORK_CONNECTED)
-              {
-                  if (rg_system_timer() > timeout)
-                  {
-                      rg_network_wifi_stop();
-                      rg_gui_alert("AI helper", "Wi-Fi did not connect. Check the name and password in the launcher.");
-                      return false;
-                  }
-                  rg_task_delay(100);
-              }
-              return true;
-          }
-
-          static esp_err_t ai_http_event(esp_http_client_event_t *evt)
-          {
-              ai_req_t *r = (ai_req_t *)evt->user_data;
-              if (evt->event_id == HTTP_EVENT_ON_DATA && r && evt->data_len > 0)
-              {
-                  size_t n = (size_t)evt->data_len;
-                  if (r->resp_len + n >= r->resp_cap)
-                      n = r->resp_cap - 1 - r->resp_len;
-                  memcpy(r->resp + r->resp_len, evt->data, n);
-                  r->resp_len += n;
-                  r->resp[r->resp_len] = 0;
-              }
-              return ESP_OK;
-          }
-
-          static void ai_request_task(void *arg)
-          {
-              ai_req_t *r = (ai_req_t *)arg;
-              esp_http_client_config_t cfg = {
-                  .url = AI_URL,
-                  .method = HTTP_METHOD_POST,
-                  .timeout_ms = 60000,
-                  .event_handler = ai_http_event,
-                  .user_data = r,
-                  .buffer_size = 2048,
-                  .buffer_size_tx = 1024,
-              };
-              esp_http_client_handle_t client = esp_http_client_init(&cfg);
-              if (!client)
-              {
-                  r->err = -1;
-                  r->done = true;
-                  vTaskDelete(NULL);
-                  return;
-              }
-              char auth[200];
-              snprintf(auth, sizeof(auth), "Bearer %s", r->key);
-              esp_http_client_set_header(client, "Content-Type", "application/json");
-              esp_http_client_set_header(client, "Authorization", auth);
-              esp_http_client_set_post_field(client, r->body, (int)r->body_len);
-              esp_err_t err = esp_http_client_perform(client);
-              r->err = (err == ESP_OK) ? 0 : (int)err;
-              r->status = esp_http_client_get_status_code(client);
-              esp_http_client_cleanup(client);
-              r->done = true;
-              vTaskDelete(NULL);
-          }
-
-          static char *ai_build_body(const char *model, const char *system, const char *user, const char *image_b64, size_t *len_out)
-          {
-              size_t b64len = image_b64 ? strlen(image_b64) : 0;
-              size_t cap = 2048 + (strlen(system) + strlen(user)) * 2 + b64len;
-              char *body = rg_alloc(cap, MEM_SLOW);
-              if (!body)
-                  return NULL;
-              size_t o = 0;
-              o += snprintf(body + o, cap - o, "{\"model\":\"%s\",\"temperature\":0.5,\"top_p\":0.9,\"max_tokens\":420,"
-                                                "\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":\"", model);
-              o += ai_json_escape(body + o, cap - o, system);
-              o += snprintf(body + o, cap - o, "\"},{\"role\":\"user\",\"content\":\"");
-              o += ai_json_escape(body + o, cap - o, user);
-              if (image_b64)
-              {
-                  o += snprintf(body + o, cap - o, " <img src=\\\"data:image/png;base64,");
-                  memcpy(body + o, image_b64, b64len);
-                  o += b64len;
-                  o += snprintf(body + o, cap - o, "\\\" />");
-              }
-              o += snprintf(body + o, cap - o, "\"}]}");
-              *len_out = o;
-              return body;
-          }
-
-          static char *ai_screenshot_base64(void)
-          {
-              if (!rg_emu_screenshot(AI_SHOT_FILE, 0, 0))
-                  return NULL;
-              FILE *fp = fopen(AI_SHOT_FILE, "rb");
-              if (!fp)
-                  return NULL;
-              fseek(fp, 0, SEEK_END);
-              long size = ftell(fp);
-              fseek(fp, 0, SEEK_SET);
-              if (size <= 0 || size > 120 * 1024)
-              {
-                  fclose(fp);
-                  remove(AI_SHOT_FILE);
-                  return NULL;
-              }
-              unsigned char *png = rg_alloc((size_t)size, MEM_SLOW);
-              size_t b64cap = ((size_t)size + 2) / 3 * 4 + 8;
-              char *b64 = rg_alloc(b64cap, MEM_SLOW);
-              if (!png || !b64 || fread(png, 1, (size_t)size, fp) != (size_t)size)
-              {
-                  fclose(fp);
-                  free(png);
-                  free(b64);
-                  return NULL;
-              }
-              fclose(fp);
-              remove(AI_SHOT_FILE);
-              size_t olen = 0;
-              if (mbedtls_base64_encode((unsigned char *)b64, b64cap, &olen, png, (size_t)size) != 0)
-              {
-                  free(png);
-                  free(b64);
-                  return NULL;
-              }
-              b64[olen] = 0;
-              free(png);
-              return b64;
-          }
-
-          static void ai_error_text(const ai_req_t *r, char *out, size_t cap)
-          {
-              if (r->err != 0 && r->status <= 0)
-              {
-                  snprintf(out, cap, "Could not reach the AI server (error %d). Check your Wi-Fi.", r->err);
-                  return;
-              }
-              const char *hint = "";
-              if (r->status == 401 || r->status == 403)
-                  hint = " Wrong or expired API key. Check retro-go/ai.txt.";
-              else if (r->status == 404)
-                  hint = " Model not found. Check model= in retro-go/ai.txt.";
-              else if (r->status == 429)
-                  hint = " Too many requests. Wait a minute and try again.";
-              char detail[160] = "";
-              cJSON *root = r->resp_len ? cJSON_Parse(r->resp) : NULL;
-              if (root)
-              {
-                  const cJSON *e = cJSON_GetObjectItem(root, "error");
-                  const cJSON *m = cJSON_IsObject(e) ? cJSON_GetObjectItem(e, "message") : NULL;
-                  if (!cJSON_IsString(m))
-                      m = cJSON_GetObjectItem(root, "detail");
-                  if (cJSON_IsString(m) && m->valuestring)
-                      snprintf(detail, sizeof(detail), " %s", m->valuestring);
-                  cJSON_Delete(root);
-              }
-              snprintf(out, cap, "AI error %d.%s%s", r->status, hint, detail);
-          }
-
-          // Runs one request and shows the answer
-          static void ai_ask(const char *question, bool with_screen)
-          {
-              ai_config_t cfg;
-              if (!ai_load_config(&cfg))
-              {
-                  rg_gui_alert("AI key missing", "Put your NVIDIA API key on the first line of the SD file retro-go/ai.txt");
-                  return;
-              }
-              if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) < 60 * 1024)
-              {
-                  rg_gui_alert("AI helper", "Not enough free memory for the network. Try quitting and starting the game again.");
-                  return;
-              }
-              if (!ai_connect())
-                  return;
-
-              const rg_app_t *app = rg_system_get_app();
-              char title[72];
-              ai_game_title(app->romPath, title, sizeof(title));
-              char system[420];
-              snprintf(system, sizeof(system),
-                       "You are a friendly retro video game helper shown on a tiny 160x128 pixel screen. "
-                       "The player is playing \"%s\" on the %s. Reply in short plain text, at most 8 short lines. "
-                       "No markdown, no emojis. Give practical hints and avoid big spoilers. "
-                       "If you are not sure about this exact game, say so briefly and give general advice.",
-                       title, ai_console_name(app->romPath));
-
-              char *b64 = NULL;
-              if (with_screen)
-              {
-                  rg_gui_draw_message("Taking screenshot...");
-                  b64 = ai_screenshot_base64();
-                  if (!b64)
-                  {
-                      rg_network_wifi_stop();
-                      rg_gui_alert("AI helper", "Could not take a screenshot.");
-                      return;
-                  }
-              }
-
-              size_t body_len = 0;
-              char *body = ai_build_body(with_screen ? cfg.vision : cfg.model, system, question, b64, &body_len);
-              free(b64);
-              ai_req_t *req = rg_alloc(sizeof(ai_req_t), MEM_ANY);
-              char *resp = rg_alloc(AI_RESP_CAP, MEM_SLOW);
-              if (!body || !req || !resp)
-              {
-                  free(body);
-                  free(req);
-                  free(resp);
-                  rg_network_wifi_stop();
-                  rg_gui_alert("AI helper", "Out of memory.");
-                  return;
-              }
-              memset(req, 0, sizeof(*req));
-              req->key = cfg.key;
-              req->body = body;
-              req->body_len = body_len;
-              req->resp = resp;
-              req->resp_cap = AI_RESP_CAP;
-              resp[0] = 0;
-
-              if (xTaskCreatePinnedToCore(&ai_request_task, "rg_ai", 16 * 1024, req, 5, NULL, 0) != pdPASS)
-              {
-                  free(body);
-                  free(req);
-                  free(resp);
-                  rg_network_wifi_stop();
-                  rg_gui_alert("AI helper", "Could not start the request task.");
-                  return;
-              }
-
-              int64_t start = rg_system_timer();
-              int last_sec = -1;
-              while (!req->done)
-              {
-                  int sec = (int)((rg_system_timer() - start) / 1000000);
-                  if (sec != last_sec)
-                  {
-                      last_sec = sec;
-                      rg_gui_draw_message("Thinking... %ds", sec);
-                      rg_gui_draw_hourglass();
-                  }
-                  rg_task_delay(100);
-              }
-
-              char *reply = rg_alloc(AI_REPLY_CAP, MEM_SLOW);
-              bool ok = false;
-              if (reply)
-              {
-                  reply[0] = 0;
-                  if (req->err == 0 && req->status >= 200 && req->status < 300)
-                  {
-                      cJSON *root = cJSON_Parse(resp);
-                      if (root)
-                      {
-                          const cJSON *choices = cJSON_GetObjectItem(root, "choices");
-                          const cJSON *first = cJSON_IsArray(choices) ? cJSON_GetArrayItem(choices, 0) : NULL;
-                          const cJSON *msg = first ? cJSON_GetObjectItem(first, "message") : NULL;
-                          const cJSON *content = msg ? cJSON_GetObjectItem(msg, "content") : NULL;
-                          if (cJSON_IsString(content) && content->valuestring && content->valuestring[0])
-                          {
-                              ai_sanitize(content->valuestring, reply, AI_REPLY_CAP);
-                              ok = reply[0] != 0;
-                          }
-                          cJSON_Delete(root);
-                      }
-                      if (!ok)
-                          snprintf(reply, AI_REPLY_CAP, "The AI sent an empty answer. Try again, or pick a different model in retro-go/ai.txt.");
-                  }
-                  else
-                  {
-                      ai_error_text(req, reply, AI_REPLY_CAP);
-                  }
-              }
-
-              rg_network_wifi_stop(); // free the radio and some RAM while we play
-              free(body);
-              free(resp);
-              free(req);
-              if (reply)
-              {
-                  ai_viewer(ok ? "AI helper" : "AI error", reply, !ok);
-                  free(reply);
-              }
-          }
-
-          static void ai_setup_help(void)
-          {
-              ai_viewer("AI setup",
-                        "1) Launcher > Options > Wi-Fi: save your network.\n"
-                        "2) On the SD card make the file retro-go/ai.txt\n"
-                        "3) First line: your NVIDIA API key (nvapi-...).\n"
-                        "Optional lines:\n"
-                        "model=nvidia/...\n"
-                        "vision=meta/llama-3.2-11b-vision-instruct\n"
-                        "Then pick a question in AI helper.",
-                        false);
-          }
-
-          void rg_ai_helper(void)
-          {
-              const rg_gui_option_t choices[] = {
-                  {1, _("I'm stuck: hint"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-                  {2, _("Look at my screen"), NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-                  {3, _("Type a question"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-                  {4, _("How to beat boss"),  NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-                  {5, _("Where do I go?"),    NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-                  {6, _("Controls & tips"),   NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-                  {7, _("Setup help"),        NULL, RG_DIALOG_FLAG_NORMAL, NULL},
-                  RG_DIALOG_END,
-              };
-              int sel = (int)rg_gui_dialog(_("AI helper"), choices, 0);
-              switch (sel)
-              {
-              case 1:
-                  ai_ask("I am stuck on a level and need a hint. Give me three short tips on what to try next.", false);
-                  break;
-              case 2:
-                  ai_ask("This is a screenshot of my game right now. I am stuck here. Tell me what to do next in three short steps.", true);
-                  break;
-              case 3:
-              {
-                  char *typed = rg_gui_input_str(_("Ask the AI"), _("Your question:"), "");
-                  if (typed && typed[0])
-                  {
-                      char question[240];
-                      snprintf(question, sizeof(question), "%.200s", typed);
-                      free(typed);
-                      ai_ask(question, false);
-                  }
-                  else
-                      free(typed);
-                  break;
-              }
-              case 4:
-                  ai_ask("How do I beat the current boss or the toughest enemy in this game? Give three short tips.", false);
-                  break;
-              case 5:
-                  ai_ask("I am lost and do not know where to go next. Give me a short hint about what to look for.", false);
-                  break;
-              case 6:
-                  ai_ask("Explain the controls and give three useful tips for this game.", false);
-                  break;
-              case 7:
-                  ai_setup_help();
-                  break;
-              default:
-                  break;
-              }
-          }
-
-          #else // networking disabled or not an ESP build
-
-          void rg_ai_helper(void)
-          {
-              rg_gui_alert("AI helper", "Not available in this build.");
-          }
-
-          #endif
-          EOF_AI_C
-          cat > /tmp/patches/ai_edits.py <<'EOF_AI_PY'
-          from pathlib import Path
-
-          def edit(path, pairs):
-              p = Path(path)
-              s = p.read_text()
-              for old, new in pairs:
-                  assert s.count(old) == 1, (path, old[:70])
-                  s = s.replace(old, new, 1)
-              p.write_text(s)
-
-          RG = "components/retro-go/"
-          assert Path(RG + "rg_ai.c").exists()
-
-          edit(RG + "rg_gui.h", [("void rg_gui_game_menu(void);\n",
-                                 "void rg_gui_game_menu(void);\nvoid rg_ai_helper(void); // in-game AI hints (rg_ai.c)\n")])
-
-          edit(RG + "rg_gui.c", [
-           ('        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n',
-            '        {7500, _("AI helper"),       NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),         NULL, have_option_btn ? RG_DIALOG_FLAG_HIDDEN : RG_DIALOG_FLAG_NORMAL, NULL},\n'),
-           ('        case 6000: rg_gui_about_menu(); break;\n',
-            '        case 7500: rg_ai_helper(); break;\n        case 6000: rg_gui_about_menu(); break;\n'),
-          ])
-
-          # the AI file talks to the network: do not let a harmless warning stop the build
-          edit(RG + "CMakeLists.txt", [("    -O2\n)\n",
-           "    -O2\n)\nset_source_files_properties(rg_ai.c PROPERTIES COMPILE_FLAGS \"-Wno-error\")\n")])
-
-          # keep internal RAM free while the AI uses Wi-Fi + TLS: put the big network buffers in PSRAM
-          sdk = Path(RG + "targets/esp32-s3-st7735/sdkconfig")
-          sdk.write_text(sdk.read_text().rstrip("\n") + "\n\n# AI helper: network buffers in PSRAM\nCONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y\nCONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y\n")
-          print("AI helper patch applied")
-          EOF_AI_PY
-          cat > /tmp/patches/verify.py <<'EOF_VERIFY'
-          import glob, hashlib, struct, sys
-
-          def check_app(d, off):
-              nseg, hashed = d[off + 1], d[off + 23]
-              p, cs = off + 24, 0xEF
-              for _ in range(nseg):
-                  _addr, ln = struct.unpack('<II', d[p:p + 8]); p += 8
-                  for b in d[p:p + ln]:
-                      cs ^= b
-                  p += ln
-              end = p + ((16 - ((p - off) % 16)) if (p - off) % 16 else 16) - 1
-              ok_sum = d[end] == cs
-              end += 1
-              ok_sha = True
-              if hashed:
-                  ok_sha = hashlib.sha256(d[off:end]).digest() == d[end:end + 32]
-              return ok_sum and ok_sha
-
-          bad = False
-          files = sorted(glob.glob('out/*.bin'))
-          if not files:
-              print('No .bin file found'); sys.exit(1)
-          for f in files:
-              d = open(f, 'rb').read()
-              print(f'== {f}: {len(d)} bytes ({len(d)/1048576:.2f} MB)')
-              if d[0] != 0xE9:
-                  print('  FAIL: not an ESP image'); bad = True; continue
-              chip = struct.unpack('<H', d[12:14])[0]
-              print(f'  chip id {chip} ({"ESP32-S3" if chip == 9 else "WRONG CHIP"}), flash size/freq byte {d[3]:#04x}')
-              bad |= chip != 9
-              if (d[3] >> 4) != 4:
-                  print('  WARNING: image header is not set for 16 MB flash')
-              if not check_app(d, 0):
-                  print('  FAIL: bootloader checksum'); bad = True
-              pt = d[0x8000:0x8000 + 0xC00]
-              for i in range(0, len(pt), 32):
-                  e = pt[i:i + 32]
-                  if e[:2] != b'\xaa\x50':
-                      break
-                  t, st, off, size = struct.unpack('<BBII', e[2:12])
-                  name = e[12:28].split(b'\0')[0].decode()
-                  ok = True
-                  if t == 0:
-                      ok = check_app(d, off)
-                  print(f'  {name:11} offset {off:#09x} size {size/1048576:5.2f} MB {"ok" if ok else "FAIL"}')
-                  bad |= not ok
-          sys.exit(1 if bad else 0)
-          EOF_VERIFY
-
-          cat > /tmp/patches/title_scroll_patch.py <<'EOF_TITLE_SCROLL'
-          from pathlib import Path
-          
-          p = Path("launcher/main/gui.c")
-          s = p.read_text()
-          old = """        char *label = (idx >= 0 && idx < list->length) ? list->items[idx].text : "";
-                  top += rg_gui_draw_text(0, top, gui.width, label, fg[selected], bg[selected], 0).height;
-          """
-          new = """        char *label = (idx >= 0 && idx < list->length) ? list->items[idx].text : "";
-                  char visible[96];
-                  if (selected && label[0] && strlen(label) > (size_t)(gui.width / 6))
-                  {
-                      // Basic 8 font: show a moving window of the full selected title.
-                      size_t len = strlen(label);
-                      size_t window = RG_MIN((size_t)(gui.width / 6), sizeof(visible) - 1);
-                      size_t offset = (rg_system_timer() / 280000) % (len + 4);
-                      for (size_t n = 0; n < window; ++n)
-                      {
-                          size_t pos = (offset + n) % (len + 4);
-                          visible[n] = pos < len ? label[pos] : ' ';
-                      }
-                      visible[window] = 0;
-                      label = visible;
-                  }
-                  top += rg_gui_draw_text(0, top, gui.width, label, fg[selected], bg[selected], 0).height;
-          """
-          assert old in s, "Could not locate launcher game-list row drawing code"
-          p.write_text(s.replace(old, new, 1))
-          
-          p = Path("launcher/main/main.c")
-          s = p.read_text()
-          old = """    bool redraw_pending = true;
-          
-              gui_init(app->isColdBoot);
-          """
-          new = """    bool redraw_pending = true;
-              int64_t next_title_redraw = 0;
-          
-              gui_init(app->isColdBoot);
-          """
-          assert old in s, "Could not locate launcher redraw state"
-          s = s.replace(old, new, 1)
-          
-          old = """        if (redraw_pending)
-                  {
-                      redraw_pending = false;
-                      gui_redraw();
-                  }
-          """
-          new = """        if (gui.browse && rg_system_timer() >= next_title_redraw)
-                  {
-                      listbox_item_t *selected_item = gui_get_selected_item(tab);
-                      if (selected_item && selected_item->text &&
-                          strlen(selected_item->text) > (size_t)(gui.width / 6))
-                          redraw_pending = true;
-                      next_title_redraw = rg_system_timer() + 140000;
-                  }
-                  if (redraw_pending)
-                  {
-                      redraw_pending = false;
-                      gui_redraw();
-                  }
-          """
-          assert old in s, "Could not locate launcher redraw loop"
-          p.write_text(s.replace(old, new, 1))
-          print("selected game title marquee patch applied")
-          EOF_TITLE_SCROLL
+          cat > /tmp/payload.b64 <<'EOF_PAYLOAD'
+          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
+          EOF_PAYLOAD
+          if ! echo "ca877a0dd3fa50155825d3ae65938989d014ee73e06a80133dc7b71bb6959887  /tmp/payload.b64" | sha256sum -c - > /dev/null 2>&1; then
+            echo "::error title=File damaged::The patch data in this workflow file is damaged or cut off. Paste the whole file again."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import base64, io, lzma, tarfile
+          data = base64.b64decode(open('/tmp/payload.b64', 'rb').read())
+          tarfile.open(fileobj=io.BytesIO(lzma.decompress(data))).extractall('/tmp/patches')
+          PY
+          ls /tmp/patches
 
       - name: 4. Apply the core improvements (plus scrolling game titles)
         run: |
@@ -2536,12 +552,16 @@ jobs:
 
           FEATURES=()
           [ "${WITH_CHEATS}" = "true" ] && FEATURES+=(cheats)
+          [ "${WITH_PERF}" = "true" ] && FEATURES+=(perf)
+          [ "${WITH_EXTRAS}" = "true" ] && FEATURES+=(extras)
           [ "${WITH_AI}" = "true" ] && FEATURES+=(ai)
 
           apply_feature() {
             local dir="$1" feature="$2"
             case "$feature" in
               cheats) ( cd "$dir" && cp /tmp/patches/rg_cheats.c components/retro-go/rg_cheats.c && python3 /tmp/patches/cheats_edits.py ) ;;
+              perf)   ( cd "$dir" && python3 /tmp/patches/perf_patch.py ) ;;
+              extras) ( cd "$dir" && python3 /tmp/patches/launcher_extras_patch.py ) ;;
               ai)     ( cd "$dir" && cp /tmp/patches/rg_ai.c components/retro-go/rg_ai.c && python3 /tmp/patches/ai_edits.py ) ;;
             esac
           }
@@ -2614,7 +634,7 @@ jobs:
             If the board is not found: hold BOOT, tap RST, release BOOT.
 
           IN GAME
-            SELECT+START = game menu, SELECT+B = options.
+            SELECT+START = game menu, SELECT+A = options.
             Game menu > Cheats, AI helper. Options > Buttons, Turbo & test, Screen fixes.
             On-screen keyboard (cheats / AI question): A=type, B=backspace, SELECT=ABC/abc/!@#, START=OK.
 
@@ -2652,43 +672,29 @@ jobs:
               Launcher > Options > Wi-Fi  --> save your SSID and password.
 
             Never put the API key inside this workflow file.
+
+          UPLOAD GAMES OVER WI-FI
+            HOME SCREEN MENU: hold SELECT, then press A (or press both together). The list starts with
+            "Wi-Fi options" and "Launcher options". Save your network in Wi-Fi options first.
+            Then Launcher options > Upload games, and pick "My Wi-Fi network"
+            or "Console hotspot" (the console makes a Wi-Fi called retro-go, password retro-go).
+            Open the address shown on the screen in your phone browser and upload into roms/gb, roms/nes ...
+            Press B when finished: the console restarts and the new games appear.
+
+          FRAMESKIP AND OVERCLOCK (game menu > Options)
+            Frameskip: Auto, or a fixed 0-4 for this game.
+            Overclock: raises the CPU speed for this game. It is saved per game. If a game crashes within
+            10 seconds of applying it, the overclock is forgotten automatically. Start low (+1, +2).
+
+          TITLE SCROLLING
+            Launcher > Options > Title scroll: Slow, Normal, Fast (default), Turbo.
           EOF_README
 
-      - name: 8. Diagnose firmware output
-        if: always()
-        run: |
-          echo "Workflow marker: S3BOY_SCROLL_TITLES_DIAGNOSTIC_V1"
-          echo "Workflow file: $GITHUB_WORKFLOW"
-          echo "Run number: $GITHUB_RUN_NUMBER"
-          echo "Commit: $GITHUB_SHA"
-          echo "Workflow status: ${{ job.status }}"
-          echo "Contents of workspace:"
-          pwd
-          ls -lah
-          echo "Contents of out/:"
-          if [ -d out ]; then
-            find out -maxdepth 2 -type f -printf '%p (%s bytes)\n' | sort
-          else
-            echo "ERROR: out/ directory was not created"
-          fi
-          if [ -d out ] && find out -maxdepth 1 -type f -name '*.bin' -size +0c | grep -q .; then
-            echo "Firmware binary found."
-          else
-            echo "ERROR: No non-empty firmware .bin found in out/"
-            exit 1
-          fi
-
-      - name: 9. Upload the firmware artifact
-        if: always()
+      - name: 8. Upload the firmware
         uses: actions/upload-artifact@v4
         with:
           name: retro-go-firmware
-          path: out/
+          path: out/*
           if-no-files-found: error
-          retention-days: 7
-'''
 
-with open("build-retro-go-scroll-titles-faster-diagnostic-v2.yml", "w", encoding="utf-8") as f:
-    f.write(yaml_content)
-
-print("Saved build-retro-go-scroll-titles-faster-diagnostic-v2.yml successfully.")
+# END_OF_WORKFLOW_FILE
