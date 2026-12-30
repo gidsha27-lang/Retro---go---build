@@ -1,4 +1,3 @@
-yaml_content = r'''# Retro-Go for an ESP32-S3 N16R8 board + 1.8" ST7735 + microSD + 8 buttons.
 #
 # HOW TO USE (phone is enough): Actions > this workflow > Run workflow > Run workflow.
 # When it shows a green tick, open the run, download the artifact "retro-go-firmware",
