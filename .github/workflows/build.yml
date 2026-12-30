@@ -198,7 +198,7 @@ jobs:
           // Only 8 buttons, so MENU and OPTION are combos
           #define RG_GAMEPAD_VIRT_MAP {\
               {RG_KEY_MENU,   .src = RG_KEY_SELECT | RG_KEY_START},\
-              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_A},\
+              {RG_KEY_OPTION, .src = RG_KEY_SELECT | RG_KEY_B},\
           }
 
           // Hold SELECT+START while powering on to open the recovery menu (the default is "any button", which a stray wire can trigger)
