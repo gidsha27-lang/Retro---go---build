@@ -2553,55 +2553,6 @@ jobs:
           s = re.sub(r'(?m)^CONFIG_ESP_MAIN_TASK_STACK_SIZE=.*\n?', '', p.read_text())
           p.write_text(s.rstrip("\n") + "\nCONFIG_ESP_MAIN_TASK_STACK_SIZE=16384\n")
           MENUFIX
-          # Start Wi-Fi + file manager at power-on, only if the SD card has retro-go/autowifi.txt
-          python3 - <<'AUTOWIFI'
-          import re
-          from pathlib import Path
-          web = Path("launcher/main/webui.c")
-          main = Path("launcher/main/main.c")
-          m = main.read_text()
-          call = "    gui_init(app->isColdBoot);\n"
-          if not web.exists() or not re.search(r"void\s+webui_start\s*\(\s*(void)?\s*\)", web.read_text()) or call not in m:
-              print("::warning::Wi-Fi autostart NOT added (launcher code differs)")
-          else:
-              hdr = Path("components/retro-go/rg_network.h").read_text()
-              show = 'rg_gui_alert("File upload IP", rg_network_get_info().ip_addr);' if "ip_addr" in hdr else ""
-              code = """
-          #ifdef RG_ENABLE_NETWORKING
-              FILE *flag = fopen(RG_STORAGE_ROOT "/retro-go/autowifi.txt", "r");
-              if (flag)
-              {
-                  fclose(flag);
-                  extern void webui_start(void);
-                  rg_wifi_config_t wifi = {0};
-                  rg_network_init();
-                  if (rg_network_wifi_read_config(0, &wifi) && wifi.ssid[0])
-                  {
-                      rg_gui_draw_message("Connecting Wi-Fi...");
-                      rg_network_wifi_stop();
-                      rg_network_wifi_set_config(&wifi);
-                      if (rg_network_wifi_start())
-                      {
-                          int64_t timeout = rg_system_timer() + 20 * 1000000;
-                          while (rg_network_get_info().state != RG_NETWORK_CONNECTED && rg_system_timer() < timeout)
-                              rg_task_delay(100);
-                          if (rg_network_get_info().state == RG_NETWORK_CONNECTED)
-                          {
-                              webui_start();
-                              SHOW_IP
-                          }
-                          else
-                              rg_gui_alert("Wi-Fi", "Did not connect. Check wifi.json.");
-                      }
-                  }
-                  else
-                      rg_gui_alert("Wi-Fi", "No network found in wifi.json.");
-              }
-          #endif
-          """.replace("SHOW_IP", show)
-              main.write_text(m.replace(call, call + code, 1))
-              print("Wi-Fi autostart added")
-          AUTOWIFI
           # Wi-Fi control panel: hotspot + web file manager on port 8080
           cat > launcher/main/panel.inc <<'PANEL'
           #pragma GCC diagnostic ignored "-Wformat-truncation"
@@ -2837,15 +2788,89 @@ jobs:
           python3 - <<'HOOK'
           import re
           from pathlib import Path
-          p = Path("launcher/main/main.c")
-          m = p.read_text()
-          m, a = re.subn(r'("No network found in wifi\.json\."\);\n)', r'\1        panel_start();\n', m)
-          m, b = re.subn(r'(?m)^(void app_main\(void\))', r'#ifdef RG_ENABLE_NETWORKING\n#include "panel.inc"\n#endif\n\n\1', m)
-          if a == 1 and b == 1:
-              p.write_text(m)
-              print("Wi-Fi panel added")
+          files = [f for f in Path("launcher/main").glob("*.c") if re.search(r"\brg_gui_about_menu\s*\(", f.read_text())]
+          if not files:
+              print("::warning::Home menu entries NOT added (menu call not found)")
           else:
-              print("::warning::Wi-Fi panel NOT added")
+              f = files[0]
+              hdr = Path("components/retro-go/rg_network.h").read_text()
+              web = Path("launcher/main/webui.c")
+              has_web = web.exists() and re.search(r"void\s+webui_start\s*\(\s*(void)?\s*\)", web.read_text())
+              code = """
+          #ifdef RG_ENABLE_NETWORKING
+          #include "panel.inc"
+
+          static const char *s3_ip(void)
+          {
+              static char ip[24];
+              rg_network_t info = rg_network_get_info();
+              snprintf(ip, sizeof(ip), "%s", info.state == RG_NETWORK_CONNECTED ? IPEXPR : "-");
+              return ip;
+          }
+
+          static void s3_connect(void)
+          {
+              static bool servers = false;
+              rg_wifi_config_t wifi = {0};
+              rg_network_init();
+              if (rg_network_get_info().state != RG_NETWORK_CONNECTED)
+              {
+                  if (!rg_network_wifi_read_config(0, &wifi) || !wifi.ssid[0])
+                  {
+                      rg_gui_alert("Wi-Fi", "No network in wifi.json");
+                      return;
+                  }
+                  rg_gui_draw_message("Connecting Wi-Fi...");
+                  rg_network_wifi_stop();
+                  rg_network_wifi_set_config(&wifi);
+                  rg_network_wifi_start();
+                  int64_t timeout = rg_system_timer() + 20 * 1000000;
+                  while (rg_network_get_info().state != RG_NETWORK_CONNECTED && rg_system_timer() < timeout)
+                      rg_task_delay(100);
+              }
+              if (rg_network_get_info().state != RG_NETWORK_CONNECTED)
+              {
+                  rg_gui_alert("Wi-Fi", "Did not connect");
+                  return;
+              }
+              if (!servers)
+              {
+                  WEBSTART
+                  panel_start();
+                  servers = true;
+              }
+              rg_gui_alert("Access IP", s3_ip());
+          }
+
+          static bool s3_wifi_menu(void)
+          {
+              const rg_gui_option_t options[] = {
+                  {1, "Wi-Fi connect", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  {2, "Access IP", (char *)s3_ip(), RG_DIALOG_FLAG_NORMAL, NULL},
+                  {3, "More...", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
+                  RG_DIALOG_END,
+              };
+              int sel = rg_gui_dialog("Home menu", options, 0);
+              if (sel == 1)
+                  s3_connect();
+              else if (sel == 2)
+                  rg_gui_alert("Access IP", s3_ip());
+              return sel == 3;
+          }
+          #define s3_home_menu(...) do { if (s3_wifi_menu()) rg_gui_about_menu(__VA_ARGS__); } while (0)
+          #else
+          #define s3_home_menu(...) rg_gui_about_menu(__VA_ARGS__)
+          #endif
+          """
+              code = code.replace("IPEXPR", "info.ip_addr" if "ip_addr" in hdr else '"see router"')
+              code = code.replace("WEBSTART", "extern void webui_start(void);\n        webui_start();" if has_web else "")
+              m = re.sub(r"\brg_gui_about_menu\s*\(", "s3_home_menu(", f.read_text())
+              end = list(re.finditer(r"(?m)^#include .*\n", m))[-1].end()
+              # step past an #ifdef block if the last include sits inside one
+              while m[:end].count("\n#if") > m[:end].count("\n#endif"):
+                  end = m.index("\n", m.index("\n#endif", end - 1) + 1) + 1
+              f.write_text(m[:end] + code + m[end:])
+              print("Wi-Fi home menu added to", f.name)
           HOOK
           # skip the slow PSRAM memory test at every boot
           sed -i 's/^CONFIG_SPIRAM_MEMTEST=y/CONFIG_SPIRAM_MEMTEST=n/' components/retro-go/targets/esp32-s3-st7735/sdkconfig
