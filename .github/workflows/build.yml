@@ -2890,25 +2890,40 @@ jobs:
             local dir="$1"; shift
             rm -rf "$dir" && cp -a retro-go "$dir" || return 1
             for f in "$@"; do apply_feature "$dir" "$f" || return 1; done
-            ( cd "$dir" && python rg_tool.py --target=esp32-s3-st7735 build-img ) || return 1
+            ( cd "$dir" && python rg_tool.py --target=esp32-s3-st7735 build-img ) 2>&1 | tee /tmp/build.log
+            [ "${PIPESTATUS[0]}" -eq 0 ] || return 1
             ls "$dir"/retro-go_*_esp32-s3-st7735.img > /dev/null 2>&1
           }
 
           mkdir -p out
           BUILT=""
-          for ((k=${#FEATURES[@]}; k>=0; k--)); do
-            if [ "$k" -eq 0 ]; then NAME="basic"; else NAME=$(IFS=+; echo "${FEATURES[*]:0:$k}"); fi
-            echo "::group::Variant: $NAME"
-            if build_variant "tree-$NAME" "${FEATURES[@]:0:$k}"; then
+          try_all() {
+            for ((k=${#FEATURES[@]}; k>=0; k--)); do
+              if [ "$k" -eq 0 ]; then NAME="basic"; else NAME=$(IFS=+; echo "${FEATURES[*]:0:$k}"); fi
+              echo "::group::Variant: $NAME"
+              if build_variant "tree-$NAME" "${FEATURES[@]:0:$k}"; then
+                echo "::endgroup::"
+                BUILT="$NAME"
+                break
+              fi
               echo "::endgroup::"
-              BUILT="$NAME"
-              break
-            fi
-            echo "::endgroup::"
-            echo "::warning title=Variant failed::The '$NAME' build failed, trying a smaller one"
-          done
+              echo "::warning title=Variant failed::The '$NAME' build failed, trying a smaller one"
+            done
+          }
+          show_errors() {
+            echo "===== BUILD ERRORS - copy these lines ====="
+            grep -m12 -A3 -E 'error:|undefined reference|fatal:' /tmp/build.log || tail -n 40 /tmp/build.log
+          }
+          try_all
+          if [ -z "$BUILT" ] && [ -f retro-go/launcher/main/panel.inc ]; then
+            show_errors
+            echo "::warning title=Panel removed::Retrying without the new web panel"
+            echo "static void panel_start(void) {}" > retro-go/launcher/main/panel.inc
+            try_all
+          fi
 
           if [ -z "$BUILT" ]; then
+            show_errors
             echo "::error::Every variant failed to build. Open the first 'Variant' group above to see why."
             exit 1
           fi
