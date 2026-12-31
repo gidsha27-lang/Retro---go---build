@@ -2460,6 +2460,106 @@ jobs:
           sys.exit(1 if bad else 0)
           EOF_VERIFY
 
+
+          cat > /tmp/patches/pause_patch.py <<'EOF_PAUSE'
+          from pathlib import Path
+
+          # Add an explicit Pause entry to the in-game menu.
+          # Opening the menu already stops gameplay; this keeps a clear "PAUSED" screen
+          # until the user presses A/B/START, then returns to the game menu.
+
+          p = Path("components/retro-go/rg_gui.c")
+          s = p.read_text()
+
+          # Inject pause helper before rg_gui_game_menu if not already present
+          if "static void rg_gui_pause_screen(void)" not in s:
+              # Place helper just before void rg_gui_game_menu
+              old = "void rg_gui_game_menu(void)\n{"
+              if old not in s:
+                  # try alternate
+                  old = "void rg_gui_game_menu(void)\r\n{"
+              helper = """static void rg_gui_pause_screen(void)
+          {
+              rg_gui_draw_rect(0, 0, RG_SCREEN_WIDTH, RG_SCREEN_HEIGHT, 0, 0, C_BLACK);
+              rg_gui_draw_text(RG_GUI_CENTER, RG_SCREEN_HEIGHT / 2 - 12, 0, "PAUSED", C_YELLOW, C_BLACK, RG_TEXT_ALIGN_CENTER);
+              rg_gui_draw_text(RG_GUI_CENTER, RG_SCREEN_HEIGHT / 2 + 4, 0, "A / B / START = back", C_WHITE, C_BLACK, RG_TEXT_ALIGN_CENTER);
+              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+              while (true)
+              {
+                  uint32_t k = rg_input_read_gamepad();
+                  if (k & (RG_KEY_A | RG_KEY_B | RG_KEY_START | RG_KEY_MENU))
+                      break;
+                  rg_task_delay(30);
+              }
+              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
+          }
+
+          void rg_gui_game_menu(void)
+          {
+          """
+              if "void rg_gui_game_menu(void)\n{" in s:
+                  s = s.replace("void rg_gui_game_menu(void)\n{", helper, 1)
+              else:
+                  raise SystemExit("rg_gui_game_menu not found")
+
+          # Add menu row: look for common game-menu option patterns and insert Pause
+          inserted = False
+          candidates = [
+              ('        {1, _("Save state"),',
+               '        {9001, _("Pause"),         NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {1, _("Save state"),'),
+              ('        {1, _("Save"),',
+               '        {9001, _("Pause"),         NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {1, _("Save"),'),
+              ('        {2, _("Load state"),',
+               '        {9001, _("Pause"),         NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {2, _("Load state"),'),
+          ]
+          for old, new in candidates:
+              if old in s and "9001, _(\"Pause\")" not in s:
+                  s = s.replace(old, new, 1)
+                  inserted = True
+                  break
+
+          # Handle switch cases for game menu selection
+          if "case 9001:" not in s:
+              for needle in (
+                  "        case 1: // Save\n",
+                  "        case 1:\n",
+                  "        case 1000:\n",
+              ):
+                  if needle in s:
+                      s = s.replace(needle, "        case 9001: rg_gui_pause_screen(); break;\n" + needle, 1)
+                      break
+              else:
+                  # AI patch style cases
+                  if "case 7500: rg_ai_helper(); break;\n" in s:
+                      s = s.replace(
+                          "case 7500: rg_ai_helper(); break;\n",
+                          "case 7500: rg_ai_helper(); break;\n        case 9001: rg_gui_pause_screen(); break;\n",
+                          1,
+                      )
+                  elif "case 6000: rg_gui_about_menu(); break;\n" in s:
+                      s = s.replace(
+                          "case 6000: rg_gui_about_menu(); break;\n",
+                          "case 9001: rg_gui_pause_screen(); break;\n        case 6000: rg_gui_about_menu(); break;\n",
+                          1,
+                      )
+
+          # Also try inserting into options array used by game menu (arg style 5500/7500)
+          if "9001, _(\"Pause\")" not in s:
+              for old, new in [
+                  ('        {5500, _("Options"),',
+                   '        {9001, _("Pause"),         NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {5500, _("Options"),'),
+                  ('        {7500, _("AI helper"),',
+                   '        {9001, _("Pause"),         NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n        {7500, _("AI helper"),'),
+              ]:
+                  if old in s:
+                      s = s.replace(old, new, 1)
+                      inserted = True
+                      break
+
+          p.write_text(s)
+          print("pause patch applied" if inserted or "rg_gui_pause_screen" in s else "pause patch partial")
+          EOF_PAUSE
+
           cat > /tmp/patches/title_scroll_patch.py <<'EOF_TITLE_SCROLL'
           from pathlib import Path
           
@@ -2531,7 +2631,7 @@ jobs:
       - name: 4. Apply the core improvements (plus scrolling game titles)
         run: |
           cd retro-go
-          for p in crop_patch remap_patch features_patch keyboard_patch title_scroll_patch; do
+          for p in crop_patch remap_patch features_patch keyboard_patch title_scroll_patch pause_patch; do
             echo "== $p"
             python3 /tmp/patches/$p.py
           done
@@ -2874,6 +2974,271 @@ jobs:
           HOOK
           # skip the slow PSRAM memory test at every boot
           sed -i 's/^CONFIG_SPIRAM_MEMTEST=y/CONFIG_SPIRAM_MEMTEST=n/' components/retro-go/targets/esp32-s3-st7735/sdkconfig
+
+          # ---- Music player inside launcher (minimp3 + rg_audio, /sd/music) ----
+          curl -fsSL -o launcher/main/minimp3.h \
+            https://raw.githubusercontent.com/lieff/minimp3/master/minimp3.h || true
+          cat > launcher/main/mp3_player.inc <<'MP3INC'
+          // In-launcher MP3 player. Files: /sd/music/*.mp3
+          // Uses Retro-Go audio (MAX98357A). Soft gain for 0.5W speaker.
+          #include "minimp3.h"
+          #include <dirent.h>
+          #include <sys/stat.h>
+          #include <string.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+
+          #define MP3_MAX 200
+          #define MP3_NAME 96
+          
+          static char mp3_names[MP3_MAX][MP3_NAME];
+          static int mp3_count = 0;
+          static int mp3_cursor = 0;
+          static int mp3_playing = -1;
+          static bool mp3_paused = false;
+          static int mp3_vol = 20;
+
+          static mp3dec_t mp3d;
+          static FILE *mp3_fp = NULL;
+          static uint8_t mp3_filebuf[16 * 1024];
+          static size_t mp3_buf_fill = 0, mp3_buf_pos = 0;
+          static mp3d_sample_t mp3_pcm[MINIMP3_MAX_SAMPLES_PER_FRAME];
+          static int mp3_pcm_left = 0, mp3_pcm_off = 0;
+          static int mp3_rate = 44100, mp3_ch = 2;
+
+          static void mp3_close(void)
+          {
+              if (mp3_fp) { fclose(mp3_fp); mp3_fp = NULL; }
+              mp3_buf_fill = mp3_buf_pos = 0;
+              mp3_pcm_left = mp3_pcm_off = 0;
+              mp3_playing = -1;
+              mp3_paused = false;
+          }
+
+          static bool mp3_open_path(const char *path)
+          {
+              mp3_close();
+              mp3_fp = fopen(path, "rb");
+              if (!mp3_fp) return false;
+              mp3dec_init(&mp3d);
+              return true;
+          }
+
+          static int mp3_decode_more(void)
+          {
+              if (!mp3_fp) return 0;
+              if (mp3_buf_pos > 0 && mp3_buf_fill > mp3_buf_pos) {
+                  memmove(mp3_filebuf, mp3_filebuf + mp3_buf_pos, mp3_buf_fill - mp3_buf_pos);
+                  mp3_buf_fill -= mp3_buf_pos;
+                  mp3_buf_pos = 0;
+              } else if (mp3_buf_pos >= mp3_buf_fill) {
+                  mp3_buf_fill = mp3_buf_pos = 0;
+              }
+              if (mp3_buf_fill < sizeof(mp3_filebuf)) {
+                  size_t n = fread(mp3_filebuf + mp3_buf_fill, 1, sizeof(mp3_filebuf) - mp3_buf_fill, mp3_fp);
+                  mp3_buf_fill += n;
+              }
+              if (mp3_buf_fill <= mp3_buf_pos) return 0;
+              mp3dec_frame_info_t info;
+              int samples = mp3dec_decode_frame(&mp3d, mp3_filebuf + mp3_buf_pos,
+                                                (int)(mp3_buf_fill - mp3_buf_pos), mp3_pcm, &info);
+              mp3_buf_pos += info.frame_bytes ? info.frame_bytes : 1;
+              if (samples > 0) {
+                  mp3_rate = info.hz;
+                  mp3_ch = info.channels;
+                  mp3_pcm_left = samples * info.channels;
+                  mp3_pcm_off = 0;
+                  return samples;
+              }
+              return 0;
+          }
+
+          static void mp3_feed_audio(void)
+          {
+              if (mp3_playing < 0 || mp3_paused || !mp3_fp) return;
+              for (int loops = 0; loops < 4; ++loops) {
+                  if (mp3_pcm_left <= 0) {
+                      if (mp3_decode_more() <= 0) {
+                          int next = (mp3_playing + 1) % (mp3_count > 0 ? mp3_count : 1);
+                          char path[RG_PATH_MAX];
+                          snprintf(path, sizeof(path), "%s/music/%s", RG_STORAGE_ROOT, mp3_names[next]);
+                          if (mp3_open_path(path)) {
+                              mp3_playing = next;
+                              mp3_cursor = next;
+                              rg_audio_set_sample_rate(mp3_rate);
+                          } else {
+                              mp3_close();
+                          }
+                          return;
+                      }
+                      rg_audio_set_sample_rate(mp3_rate);
+                  }
+                  enum { N = 256 };
+                  rg_audio_sample_t out[N];
+                  int n = 0;
+                  float gain = mp3_vol / 100.f;
+                  while (n < N && mp3_pcm_left > 0) {
+                      int16_t l, r;
+                      if (mp3_ch >= 2) {
+                          l = mp3_pcm[mp3_pcm_off++];
+                          r = mp3_pcm[mp3_pcm_off++];
+                          mp3_pcm_left -= 2;
+                      } else {
+                          l = r = mp3_pcm[mp3_pcm_off++];
+                          mp3_pcm_left -= 1;
+                      }
+                      out[n].left  = (int)(l * gain);
+                      out[n].right = (int)(r * gain);
+                      n++;
+                  }
+                  if (n > 0)
+                      rg_audio_submit(out, n);
+              }
+          }
+
+          static void mp3_scan(void)
+          {
+              mp3_count = 0;
+              char dirpath[RG_PATH_MAX];
+              snprintf(dirpath, sizeof(dirpath), "%s/music", RG_STORAGE_ROOT);
+              DIR *d = opendir(dirpath);
+              if (!d) return;
+              struct dirent *e;
+              while ((e = readdir(d)) && mp3_count < MP3_MAX) {
+                  const char *n = e->d_name;
+                  size_t len = strlen(n);
+                  if (len < 5 || n[0] == '.') continue;
+                  if (strcasecmp(n + len - 4, ".mp3") != 0) continue;
+                  snprintf(mp3_names[mp3_count], MP3_NAME, "%s", n);
+                  mp3_count++;
+              }
+              closedir(d);
+          }
+
+          static void mp3_draw(void)
+          {
+              rg_display_clear(C_BLACK);
+              char line[128];
+              snprintf(line, sizeof(line), "Music  Vol %d%%  %s",
+                       mp3_vol, mp3_playing < 0 ? "STOP" : mp3_paused ? "PAUSE" : "PLAY");
+              rg_gui_draw_text(2, 2, 0, line, C_CYAN, C_BLACK, 0);
+              const int rows = 9;
+              int top = (mp3_cursor / rows) * rows;
+              for (int i = top; i < mp3_count && i < top + rows; i++) {
+                  int y = 16 + (i - top) * 11;
+                  rg_color_t fg = (i == mp3_playing) ? C_GREEN : (i == mp3_cursor) ? C_YELLOW : C_WHITE;
+                  snprintf(line, sizeof(line), "%s%.22s", i == mp3_cursor ? ">" : " ", mp3_names[i]);
+                  rg_gui_draw_text(2, y, 0, line, fg, C_BLACK, 0);
+              }
+              rg_gui_draw_text(2, RG_SCREEN_HEIGHT - 12, 0, "A play B stop START pause SEL vol MENU back", C_GRAY, C_BLACK, 0);
+          }
+
+          static void mp3_play_index(int idx)
+          {
+              if (mp3_count <= 0) return;
+              idx = (idx + mp3_count) % mp3_count;
+              char path[RG_PATH_MAX];
+              snprintf(path, sizeof(path), "%s/music/%s", RG_STORAGE_ROOT, mp3_names[idx]);
+              if (!mp3_open_path(path)) {
+                  rg_gui_alert("Music", "Could not open file");
+                  return;
+              }
+              mp3_playing = idx;
+              mp3_cursor = idx;
+              mp3_paused = false;
+              rg_audio_set_sample_rate(44100);
+              rg_audio_set_mute(false);
+          }
+
+          static void mp3_player_run(void)
+          {
+              mp3_scan();
+              if (mp3_count == 0) {
+                  rg_gui_alert("Music", "No .mp3 in /sd/music");
+                  return;
+              }
+              mp3_draw();
+              while (true) {
+                  mp3_feed_audio();
+                  uint32_t k = rg_input_read_gamepad();
+                  static uint32_t last = 0;
+                  uint32_t pressed = k & ~last;
+                  last = k;
+                  if (pressed & RG_KEY_UP) {
+                      mp3_cursor = (mp3_cursor + mp3_count - 1) % mp3_count;
+                      mp3_draw();
+                  } else if (pressed & RG_KEY_DOWN) {
+                      mp3_cursor = (mp3_cursor + 1) % mp3_count;
+                      mp3_draw();
+                  } else if (pressed & RG_KEY_A) {
+                      mp3_play_index(mp3_cursor);
+                      mp3_draw();
+                  } else if (pressed & RG_KEY_B) {
+                      mp3_close();
+                      rg_audio_set_mute(true);
+                      mp3_draw();
+                  } else if (pressed & RG_KEY_LEFT) {
+                      mp3_play_index((mp3_playing < 0 ? mp3_cursor : mp3_playing) - 1);
+                      mp3_draw();
+                  } else if (pressed & RG_KEY_RIGHT) {
+                      mp3_play_index((mp3_playing < 0 ? mp3_cursor : mp3_playing) + 1);
+                      mp3_draw();
+                  } else if (pressed & RG_KEY_START) {
+                      if (mp3_playing >= 0) {
+                          mp3_paused = !mp3_paused;
+                          rg_audio_set_mute(mp3_paused);
+                          mp3_draw();
+                      }
+                  } else if (pressed & RG_KEY_SELECT) {
+                      mp3_vol = (mp3_vol >= 100) ? 10 : mp3_vol + 10;
+                      mp3_draw();
+                  } else if (pressed & (RG_KEY_MENU | RG_KEY_OPTION)) {
+                      mp3_close();
+                      rg_audio_set_mute(false);
+                      break;
+                  }
+                  rg_task_delay(10);
+              }
+          }
+          MP3INC
+
+          python3 - <<'MP3HOOK'
+          from pathlib import Path
+          import re
+          for f in Path("launcher/main").glob("*.c"):
+              t = f.read_text()
+              if "s3_wifi_menu" not in t and "s3_home_menu" not in t:
+                  continue
+              if "mp3_player_run" in t:
+                  print("Music already hooked in", f.name)
+                  break
+              if 'panel.inc"' in t:
+                  t = t.replace('#include "panel.inc"', '#include "panel.inc"\n#include "mp3_player.inc"', 1)
+              else:
+                  m = list(re.finditer(r"(?m)^#include .*\n", t))
+                  if m:
+                      end = m[-1].end()
+                      t = t[:end] + '#include "mp3_player.inc"\n' + t[end:]
+              # Music option
+              t2 = t
+              t2 = t2.replace(
+                  '{3, "More...", NULL, RG_DIALOG_FLAG_NORMAL, NULL},',
+                  '{4, "Music", NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n                  {3, "More...", NULL, RG_DIALOG_FLAG_NORMAL, NULL},',
+                  1,
+              )
+              t2 = t2.replace(
+                  'else if (sel == 2)\n                  rg_gui_alert("Access IP", s3_ip());\n              return sel == 3;',
+                  'else if (sel == 2)\n                  rg_gui_alert("Access IP", s3_ip());\n              else if (sel == 4)\n                  mp3_player_run();\n              return sel == 3;',
+                  1,
+              )
+              f.write_text(t2)
+              print("Music hooked in", f.name)
+              break
+          else:
+              print("::warning::Could not hook Music into home menu")
+          MP3HOOK
+
+
           # Soft-protect 0.5W speaker: default volume 20/100 (user can raise carefully in Options)
           python3 - <<'VOL'
           from pathlib import Path
@@ -3008,7 +3373,8 @@ jobs:
             If the board is not found: hold BOOT, tap RST, release BOOT.
 
           IN GAME
-            SELECT+START = game menu, SELECT+A = options.
+            SELECT+START = game menu (pauses game), SELECT+A = options.
+            Game menu > Pause = full-screen pause until A/B/START.
             Game menu > Cheats, AI helper. Options > Buttons, Turbo & test, Screen fixes.
             On-screen keyboard (cheats / AI question): A=type, B=backspace, SELECT=ABC/abc/!@#, START=OK.
 
