@@ -3040,6 +3040,72 @@ jobs:
               print("::warning::Music Player tab NOT added")
           MUSIC
           python3 /tmp/music.py
+          # Faster buttons + momentary power button on GPIO 20
+          cat > /tmp/buttons.py <<'BUTTONS'
+          import re
+          from pathlib import Path
+          f = Path("components/retro-go/rg_input.c")
+          s = f.read_text()
+          Path("/tmp/rg_input.orig").write_text(s)
+          # faster polling and shortest press debounce, where the code has them
+          s, a = re.subn(r"(?m)^(#define\s+\w*DEBOUNCE\w*PRESS\w*\s+)\(?\d+\)?", r"\g<1>1", s)
+          s, b = re.subn(r"rg_task_delay\(10\);", "rg_task_delay(5);", s)
+          print("Button tuning: debounce", a, "polling", b)
+          code = r"""
+          #include <driver/gpio.h>
+          #include <driver/rtc_io.h>
+          #include <esp_sleep.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+
+          #define PWR_PIN GPIO_NUM_20
+          #define LED_PIN GPIO_NUM_2
+
+          static void s3_power_task(void *arg)
+          {
+              rtc_gpio_hold_dis(LED_PIN);
+              rtc_gpio_deinit(LED_PIN);
+              gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
+              gpio_set_level(LED_PIN, 1);
+              rtc_gpio_deinit(PWR_PIN);
+              gpio_reset_pin(PWR_PIN); /* GPIO 20 is USB D+ by default */
+              gpio_set_direction(PWR_PIN, GPIO_MODE_INPUT);
+              gpio_set_pull_mode(PWR_PIN, GPIO_PULLUP_ONLY);
+              /* ignore the press that switched us on */
+              while (gpio_get_level(PWR_PIN) == 0)
+                  vTaskDelay(pdMS_TO_TICKS(50));
+              int held = 0;
+              while (held < 20)
+              {
+                  vTaskDelay(pdMS_TO_TICKS(50));
+                  held = gpio_get_level(PWR_PIN) == 0 ? held + 1 : 0;
+              }
+              gpio_set_level(LED_PIN, 0);
+              while (gpio_get_level(PWR_PIN) == 0)
+                  vTaskDelay(pdMS_TO_TICKS(50));
+              vTaskDelay(pdMS_TO_TICKS(100));
+              rtc_gpio_init(LED_PIN);
+              rtc_gpio_set_direction(LED_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
+              rtc_gpio_set_level(LED_PIN, 0);
+              rtc_gpio_hold_en(LED_PIN);
+              esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+              rtc_gpio_pullup_en(PWR_PIN);
+              rtc_gpio_pulldown_dis(PWR_PIN);
+              esp_sleep_enable_ext0_wakeup(PWR_PIN, 0);
+              esp_deep_sleep_start();
+          }
+
+          """
+          m = re.search(r"(?m)^void rg_input_init\(void\)\s*\{\n", s)
+          if m:
+              start = '    xTaskCreate(s3_power_task, "s3_power", 3072, NULL, 5, NULL);\n'
+              s = s[:m.start()] + code + s[m.start():m.end()] + start + s[m.end():]
+              print("Power button added")
+          else:
+              print("::warning::Power button NOT added")
+          f.write_text(s)
+          BUTTONS
+          python3 /tmp/buttons.py
           python3 - <<'HOOK'
           import re
           from pathlib import Path
@@ -3200,6 +3266,12 @@ jobs:
             grep -m12 -A3 -E 'error:|undefined reference|fatal:' /tmp/build.log || tail -n 40 /tmp/build.log
           }
           try_all
+          if [ -z "$BUILT" ] && [ -f /tmp/rg_input.orig ]; then
+            show_errors
+            echo "::warning title=Buttons removed::Retrying without the button changes"
+            cp /tmp/rg_input.orig retro-go/components/retro-go/rg_input.c
+            try_all
+          fi
           if [ -z "$BUILT" ] && [ -f retro-go/launcher/main/panel.inc ]; then
             show_errors
             echo "::warning title=Panel removed::Retrying without the new web panel"
