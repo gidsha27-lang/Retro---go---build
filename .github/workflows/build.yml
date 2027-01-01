@@ -2872,6 +2872,14 @@ jobs:
 
           static int s3_cmp(const void *a, const void *b) { return strcasecmp(*(char *const *)a, *(char *const *)b); }
 
+          /* overwrite the audio buffers with silence so nothing keeps looping */
+          static void s3_silence(void)
+          {
+              static FRAME quiet[512];
+              for (int i = 0; i < 16; i++)
+                  rg_audio_submit(quiet, 512);
+          }
+          
           static void s3_player(const char *folder, const char *first)
           {
               static unsigned char in[4096];
@@ -2936,6 +2944,7 @@ jobs:
                       if (hit & RG_KEY_A)
                       {
                           paused = !paused;
+                          if (paused) s3_silence();
                           rg_gui_draw_text(8, top + 4, sw - 16, paused ? "PAUSED" : num, dim, bg, 0);
                       }
                       VOLUME
@@ -2990,6 +2999,7 @@ jobs:
                           rg_gui_draw_rect(10, top + 54, w, 4, 0, hi, hi);
                       }
                   }
+                  s3_silence();
                   MP3FreeDecoder(dec);
                   fclose(f);
                   song = (song + step + count) % count;
