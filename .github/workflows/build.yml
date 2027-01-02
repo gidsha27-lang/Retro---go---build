@@ -2872,53 +2872,151 @@ jobs:
               f.write_text(m[:end] + code + m[end:])
               print("Wi-Fi home menu added to", f.name)
           HOOK
-          # GPIO 41 = save and go home, GPIO 39 = quick save (only while a game is running)
-          python3 - <<'HOME'
+          # Faster button polling: 1000 Hz tick, and a delay that can never round down to zero
+          python3 - <<'FAST'
+          from pathlib import Path
+          cfg = Path("components/retro-go/targets/esp32-s3-st7735/sdkconfig")
+          cfg.write_text(cfg.read_text().rstrip("\n") + "\nCONFIG_FREERTOS_HZ=1000\n")
+          f = Path("components/retro-go/rg_input.c")
+          s = f.read_text()
+          n = s.count("rg_task_delay(10);")
+          s = s.replace("rg_task_delay(10);", "rg_task_delay(portTICK_PERIOD_MS > 4 ? portTICK_PERIOD_MS : 4);")
+          f.write_text("#include <freertos/FreeRTOS.h>\n" + s)
+          print("Faster button polling:", n, "places")
+          FAST
+          # "Instant" game-menu entry + GPIO 39 jump button (launcher only)
+          python3 - <<'INSTANT'
+          import re
+          from pathlib import Path
+          app = Path("launcher/main/applications.c")
+          s = app.read_text()
+          start = re.search(r"(?m)^static void application_start\(retro_file_t \*\w+, *int \w+\)\s*\{", s)
+          label = re.search(r'"(Resume game|New [Gg]ame)"', s)
+          main = next((f for f in Path("launcher/main").glob("*.c") if "rg_input_read_gamepad()" in f.read_text()), None)
+          ok = False
+          if start and label and main:
+              head = list(re.finditer(r"(?m)^[A-Za-z].*\(.*retro_file_t \*(\w+).*\)\s*\n\{", s[:label.start()]))
+              end = s.find("RG_DIALOG_END", label.start())
+              call = re.compile(r"(\w+) *= *rg_gui_dialog\([^;]*\);").search(s, end) if end > 0 else None
+              if head and call:
+                  var, sel = head[-1][1], call[1]
+                  after = f"\n    if ({sel} == 777)\n        s3_instant_set({var});"
+                  s = s[:call.end()] + after + s[call.end():]
+                  s = s[:end] + '{777, "Instant", NULL, RG_DIALOG_FLAG_NORMAL, NULL},\n            ' + s[end:]
+                  s = re.sub(r"(\w+\s*\[)\d+(\]\s*=\s*\{[^;]*777)", r"\1\2", s)
+                  helper = """#define S3_FILE RG_STORAGE_ROOT "/retro-go/instant.txt"
+          static bool s3_recording;
+          static void application_start(retro_file_t *file, int load_state);
+
+          static void s3_switch(const char *part, const char *name, const char *args, uint32_t flags)
+          {
+              if (!s3_recording)
+              {
+                  rg_system_switch_app(part, name, args, flags);
+                  return;
+              }
+              FILE *f = fopen(S3_FILE, "w");
+              if (f)
+              {
+                  fprintf(f, "%s\\n%s\\n%s\\n%u\\n", part, name, args, (unsigned)flags);
+                  fclose(f);
+              }
+              rg_gui_alert("Instant", f ? "Saved to button 39" : "Could not save");
+          }
+
+          static void s3_instant_set(retro_file_t *file)
+          {
+              s3_recording = true;
+              application_start(file, 0);
+              s3_recording = false;
+          }
+
+          """
+                  pos = s.index(start[0])
+                  head_part, body = s[:pos], s[pos:]
+                  body = re.sub(r"\brg_system_switch_app\(", "s3_switch(", body)
+                  app.write_text(head_part + helper + body)
+                  m = main.read_text()
+                  keys = """
+          #include <driver/gpio.h>
+
+          static uint32_t s3_keys(void)
+          {
+              static bool ready = false, was = true;
+              if (!ready)
+              {
+                  gpio_reset_pin(39);
+                  gpio_set_direction(39, GPIO_MODE_INPUT);
+                  gpio_set_pull_mode(39, GPIO_PULLUP_ONLY);
+                  ready = true;
+                  return rg_input_read_gamepad();
+              }
+              bool down = !gpio_get_level(39);
+              if (down && !was)
+              {
+                  char part[32], name[32], args[300], num[16];
+                  FILE *f = fopen(RG_STORAGE_ROOT "/retro-go/instant.txt", "r");
+                  bool good = f && fgets(part, sizeof(part), f) && fgets(name, sizeof(name), f) &&
+                              fgets(args, sizeof(args), f) && fgets(num, sizeof(num), f);
+                  if (f)
+                      fclose(f);
+                  if (good)
+                  {
+                      part[strcspn(part, "\\n")] = name[strcspn(name, "\\n")] = args[strcspn(args, "\\n")] = 0;
+                      rg_system_switch_app(part, name, args, strtoul(num, NULL, 10));
+                  }
+                  else
+                      rg_gui_alert("Instant", "Pick a game and choose Instant first");
+              }
+              was = down;
+              return rg_input_read_gamepad();
+          }
+          """
+                  last = list(re.finditer(r"(?m)^#include .*\n", m))[-1].end()
+                  m = m[:last] + keys + m[last:].replace("rg_input_read_gamepad()", "s3_keys()")
+                  main.write_text(m)
+                  ok = True
+          print("Instant feature added" if ok else "::warning::Instant NOT added (launcher code differs)")
+          INSTANT
+          # GPIO 41 = pause / resume (no menu), games only
+          python3 - <<'PAUSE'
           import re
           from pathlib import Path
           f = Path("components/retro-go/rg_input.c")
           s = f.read_text()
           hdr = Path("components/retro-go/rg_system.h").read_text()
-          s, n = re.subn(r"(?m)^uint32_t rg_input_read_gamepad\(void\)", "static uint32_t s3_read_gamepad(void)", s)
-          assert n == 1, "rg_input_read_gamepad not found"
-          slot = "rg_system_get_app()->saveSlot" if "saveSlot" in hdr else "0"
-          code = """
-          #include <driver/gpio.h>
+          m = re.search(r"(?m)^uint32_t rg_input_read_gamepad\(void\)\s*\{\n", s)
+          if not m:
+              print("::warning::Pause button NOT added")
+          else:
+              # keep Retro-Go's watchdog happy while the game is frozen
+              tick = "rg_system_tick(0);" if re.search(r"void\s+rg_system_tick\s*\(", hdr) else ""
+              code = """#include <driver/gpio.h>
 
-          uint32_t rg_input_read_gamepad(void)
+          static void s3_pause_check(void)
           {
-              static bool ready = false, busy = false, was_home = true, was_save = true;
+              static bool ready = false;
               if (!ready)
               {
-                  const int pins[2] = {41, 39};
-                  for (int i = 0; i < 2; i++)
-                  {
-                      gpio_reset_pin(pins[i]);
-                      gpio_set_direction(pins[i], GPIO_MODE_INPUT);
-                      gpio_set_pull_mode(pins[i], GPIO_PULLUP_ONLY);
-                  }
+                  gpio_reset_pin(41);
+                  gpio_set_direction(41, GPIO_MODE_INPUT);
+                  gpio_set_pull_mode(41, GPIO_PULLUP_ONLY);
                   ready = true;
+                  return;
               }
-              bool home = !gpio_get_level(41), save = !gpio_get_level(39);
-              bool go_home = home && !was_home, do_save = save && !was_save;
-              was_home = home;
-              was_save = save;
               const rg_app_t *app = rg_system_get_app();
-              if ((go_home || do_save) && !busy && app && !app->isLauncher)
-              {
-                  busy = true;
-                  if (!rg_emu_save_state(SLOT))
-                      rg_gui_alert("Save failed", "Your game is still running");
-                  else if (go_home)
-                      rg_system_exit();
-                  busy = false;
-              }
-              return s3_read_gamepad();
+              if (gpio_get_level(41) || !app || app->isLauncher)
+                  return;
+              while (!gpio_get_level(41)) { TICK rg_task_delay(20); } /* wait for release */
+              while (gpio_get_level(41)) { TICK rg_task_delay(20); }  /* paused */
+              while (!gpio_get_level(41)) { TICK rg_task_delay(20); }
           }
-          """.replace("SLOT", slot)
-          f.write_text(s + code)
-          print("Save & Home and Quick Save buttons added")
-          HOME
+
+          """.replace("TICK", tick)
+              s = s[:m.start()] + code + m[0] + "    s3_pause_check();\n" + s[m.end():]
+              f.write_text(s)
+              print("Pause button added")
+          PAUSE
           # skip the slow PSRAM memory test at every boot
           sed -i 's/^CONFIG_SPIRAM_MEMTEST=y/CONFIG_SPIRAM_MEMTEST=n/' components/retro-go/targets/esp32-s3-st7735/sdkconfig
           # Soft-protect 0.5W speaker: default volume 20/100 (user can raise carefully in Options)
