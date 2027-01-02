@@ -117,7 +117,7 @@ jobs:
           // Storage (built-in microSD sharing SPI2_HOST with the ST7735 TFT)
           #define RG_STORAGE_ROOT             "/sd"
           #define RG_STORAGE_SDSPI_HOST       SPI2_HOST
-          #define RG_STORAGE_SDSPI_SPEED      10000000   // 10 MHz – reliable on shared SPI bus
+          #define RG_STORAGE_SDSPI_SPEED      10000000   // 10 MHz – reliable on shared SPI
 
           // Audio: MAX98357A I2S amp + 8 ohm 0.5W speaker (VERY fragile — see README)
           // Hardware must limit power: amp on 3V3 only, GAIN pin tied to VIN (3 dB lowest gain).
@@ -2535,6 +2535,92 @@ jobs:
             echo "== $p"
             python3 /tmp/patches/$p.py
           done
+
+          # ----- Button responsiveness + clean power button (GPIO 12) -----
+          python3 - <<'BUTTONS'
+          import re
+          from pathlib import Path
+          f = Path("components/retro-go/rg_input.c")
+          s = f.read_text()
+
+          # 1) Make the input task poll faster (was 10 ms → 4 ms)
+          #    This is the main source of laggy buttons.
+          s, n = re.subn(r"rg_task_delay\(10\);", "rg_task_delay(4);", s)
+          print(f"Input poll delay changed: {n} places")
+
+          # 2) Shorten press debounce where the macros exist (safe values)
+          s, n = re.subn(r"(?m)^(#define\s+\w*DEBOUNCE\w*PRESS\w*\s+)\(?\d+\)?", r"\g<1>2", s)
+          print(f"Debounce macros tuned: {n}")
+
+          # 3) Clean power-button task on GPIO 12 (long-press ≈ 1 s → deep sleep)
+          code = r"""
+          #include <driver/gpio.h>
+          #include <driver/rtc_io.h>
+          #include <esp_sleep.h>
+          #include <freertos/FreeRTOS.h>
+          #include <freertos/task.h>
+
+          #define PWR_PIN GPIO_NUM_12
+          #define LED_PIN GPIO_NUM_2
+
+          static void s3_power_task(void *arg)
+          {
+              gpio_reset_pin(LED_PIN);
+              gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
+              gpio_set_level(LED_PIN, 1);
+
+              gpio_reset_pin(PWR_PIN);
+              gpio_set_direction(PWR_PIN, GPIO_MODE_INPUT);
+              gpio_pullup_en(PWR_PIN);
+              gpio_pulldown_dis(PWR_PIN);
+
+              // Ignore the press that woke the board
+              while (gpio_get_level(PWR_PIN) == 0)
+                  vTaskDelay(pdMS_TO_TICKS(20));
+
+              int held = 0;
+              while (true)
+              {
+                  vTaskDelay(pdMS_TO_TICKS(40));
+                  if (gpio_get_level(PWR_PIN) == 0)
+                  {
+                      if (++held >= 25)          // ~1 second
+                      {
+                          gpio_set_level(LED_PIN, 0);
+                          while (gpio_get_level(PWR_PIN) == 0)
+                              vTaskDelay(pdMS_TO_TICKS(20));
+                          vTaskDelay(pdMS_TO_TICKS(80));
+
+                          rtc_gpio_init(LED_PIN);
+                          rtc_gpio_set_direction(LED_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
+                          rtc_gpio_set_level(LED_PIN, 0);
+                          rtc_gpio_hold_en(LED_PIN);
+
+                          rtc_gpio_init(PWR_PIN);
+                          rtc_gpio_set_direction(PWR_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+                          rtc_gpio_pullup_en(PWR_PIN);
+                          rtc_gpio_pulldown_dis(PWR_PIN);
+
+                          esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+                          esp_sleep_enable_ext0_wakeup(PWR_PIN, 0);
+                          esp_deep_sleep_start();
+                      }
+                  }
+                  else
+                      held = 0;
+              }
+          }
+          """
+          m = re.search(r"(?m)^void rg_input_init\(void\)\s*\{\n", s)
+          if m:
+              start = '    xTaskCreate(s3_power_task, "s3_power", 3072, NULL, 5, NULL);\n'
+              s = s[:m.start()] + code + s[m.start():m.end()] + start + s[m.end():]
+              print("Power button task added")
+          else:
+              print("WARNING: could not find rg_input_init – power button skipped")
+
+          f.write_text(s)
+          BUTTONS
           # Launcher Options crash fix attempt
           python3 - <<'MENUFIX'
           import re
@@ -2785,348 +2871,6 @@ jobs:
                   httpd_register_uri_handler(srv, &uris[i]);
           }
           PANEL
-          # Music player + play-time tracker
-          cat > /tmp/extra.py <<'EXTRA'
-          import re
-          from pathlib import Path
-          C = r"""
-          #include <dirent.h>
-
-          static void s3_playtime(void)
-          {
-              static char path[16][200], label[16][64], mins[16][16];
-              static unsigned secs[16];
-              static rg_gui_option_t opt[17];
-              char line[240];
-              int count = 0;
-              FILE *f = fopen(RG_STORAGE_ROOT "/retro-go/playtime.txt", "r");
-              while (f && fgets(line, sizeof(line), f))
-              {
-                  unsigned t;
-                  char name[200];
-                  if (sscanf(line, "%u %199[^\n]", &t, name) != 2) continue;
-                  int i = 0;
-                  while (i < count && strcmp(path[i], name)) i++;
-                  if (i == count)
-                  {
-                      if (count == 16) continue;
-                      strcpy(path[i], name);
-                      secs[i] = 0;
-                      count++;
-                  }
-                  secs[i] += t;
-              }
-              if (f) fclose(f);
-              if (!count)
-              {
-                  rg_gui_alert("Play time", "Nothing recorded yet");
-                  return;
-              }
-              for (int i = 0; i < count; i++)
-              {
-                  const char *base = strrchr(path[i], '/');
-                  snprintf(label[i], 64, "%.60s", base ? base + 1 : path[i]);
-                  snprintf(mins[i], 16, "%u min", secs[i] / 60);
-                  opt[i] = (rg_gui_option_t){i + 1, label[i], mins[i], RG_DIALOG_FLAG_NORMAL, NULL};
-              }
-              opt[count] = (rg_gui_option_t)RG_DIALOG_END;
-              rg_gui_dialog("Play time", opt, 0);
-          }
-          """
-          audio = Path("components/retro-go/rg_audio.h").read_text()
-          frame = "rg_audio_frame_t" if "rg_audio_frame_t" in audio else "rg_audio_sample_t"
-          Path("launcher/main/extra.inc").write_text("#pragma GCC diagnostic ignored \"-Wformat-truncation\"\n" + C.replace("FRAME", frame))
-          dep = Path("launcher/main/idf_component.yml")
-          if not dep.exists():
-              dep.write_text('dependencies:\n  chmorgan/esp-libhelix-mp3: "*"\n')
-          # record session length whenever a game is left
-          sysc = Path("components/retro-go/rg_system.c")
-          s = sysc.read_text()
-          Path("/tmp/rg_system.orig").write_text(s)
-          hook = """
-              {
-                  const rg_app_t *a = rg_system_get_app();
-                  if (a && !a->isLauncher && a->romPath && a->romPath[0])
-                  {
-                      FILE *f = fopen(RG_STORAGE_ROOT "/retro-go/playtime.txt", "a");
-                      if (f)
-                      {
-                          fprintf(f, "%u %s\\n", (unsigned)(rg_system_timer() / 1000000), a->romPath);
-                          fclose(f);
-                      }
-                  }
-              }
-          """
-          s, n = re.subn(r"(?m)^void rg_system_switch_app\([^)]*\)\s*\{\n", lambda m: m[0] + hook, s)
-          sysc.write_text(s)
-          print("Play-time hook:", "added" if n == 1 else "NOT added")
-          EXTRA
-          python3 /tmp/extra.py
-          # Music Player tab inside the launcher
-          cat > /tmp/music.py <<'MUSIC'
-          import re
-          from pathlib import Path
-          C = r"""
-          #include <dirent.h>
-          #include "mp3dec.h"
-
-          static int s3_cmp(const void *a, const void *b) { return strcasecmp(*(char *const *)a, *(char *const *)b); }
-
-          /* overwrite the audio buffers with silence so nothing keeps looping */
-          static void s3_silence(void)
-          {
-              static FRAME quiet[512];
-              for (int i = 0; i < 16; i++)
-                  rg_audio_submit(quiet, 512);
-          }
-          
-          static void s3_player(const char *folder, const char *first)
-          {
-              static unsigned char in[4096];
-              static short pcm[2304];
-              static FRAME out[1152];
-              char **list = NULL;
-              int count = 0, cap = 0, song = 0, rate = 0;
-              DIR *d = opendir(folder);
-              struct dirent *e;
-              while (d && (e = readdir(d)))
-              {
-                  const char *x = strrchr(e->d_name, '.');
-                  if (!x || strcasecmp(x, ".mp3") || e->d_name[0] == '.') continue;
-                  if (count == cap)
-                  {
-                      char **more = realloc(list, (cap + 64) * sizeof(char *));
-                      if (!more) break;
-                      list = more;
-                      cap += 64;
-                  }
-                  if (!(list[count] = strdup(e->d_name))) break;
-                  count++;
-              }
-              if (d) closedir(d);
-              if (!count) { free(list); return; }
-              qsort(list, count, sizeof(char *), s3_cmp);
-              for (int i = 0; i < count; i++)
-                  if (!strcmp(list[i], first)) song = i;
-
-              int sw = SCREEN_W, sh = SCREEN_H;
-              int fg = COLOR("foreground", 0xFFFF), hi = COLOR("list_selected_fg", 0x07E0), dim = COLOR("list_standard_fg", 0x8410);
-              int bg = 0x0000, top = sh - 80, step = 1;
-              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
-              while (step)
-              {
-                  char path[300], title[48], num[32];
-                  snprintf(path, sizeof(path), "%s/%s", folder, list[song]);
-                  FILE *f = fopen(path, "rb");
-                  HMP3Decoder dec = f ? MP3InitDecoder() : NULL;
-                  if (!dec) { if (f) fclose(f); break; }
-                  fseek(f, 0, SEEK_END);
-                  long size = ftell(f);
-                  rewind(f);
-                  snprintf(title, sizeof(title), "%.*s", (int)strlen(list[song]) - 4, list[song]);
-                  snprintf(num, sizeof(num), "TRACK %d/%d", song + 1, count);
-                  rg_gui_draw_rect(4, top, sw - 8, 76, 2, hi, bg);
-                  rg_gui_draw_text(8, top + 4, sw - 16, num, dim, bg, 0);
-                  rg_gui_draw_text(8, top + 17, sw - 16, title, fg, bg, 0);
-                  rg_gui_draw_text(8, top + 61, sw - 16, "A:Play B:Exit <> Skip", dim, bg, 0);
-                  int left = 0, frames = 0, peak = 0;
-                  bool paused = false;
-                  unsigned char *ptr = in;
-                  uint32_t last = rg_input_read_gamepad();
-                  step = 1;
-                  while (true)
-                  {
-                      uint32_t keys = rg_input_read_gamepad(), hit = keys & ~last;
-                      last = keys;
-                      if (hit & RG_KEY_B) { step = 0; break; }
-                      if (hit & RG_KEY_RIGHT) break;
-                      if (hit & RG_KEY_LEFT) { step = -1; break; }
-                      if (hit & RG_KEY_A)
-                      {
-                          paused = !paused;
-                          if (paused) s3_silence();
-                          rg_gui_draw_text(8, top + 4, sw - 16, paused ? "PAUSED" : num, dim, bg, 0);
-                      }
-                      VOLUME
-                      if (paused) { rg_task_delay(30); continue; }
-                      if (left < 2048)
-                      {
-                          memmove(in, ptr, left);
-                          left += fread(in + left, 1, sizeof(in) - left, f);
-                          ptr = in;
-                      }
-                      int skip = MP3FindSyncWord(ptr, left);
-                      if (skip < 0)
-                      {
-                          if (feof(f)) break;
-                          left = 0;
-                          continue;
-                      }
-                      ptr += skip;
-                      left -= skip;
-                      int err = MP3Decode(dec, &ptr, &left, pcm, 0);
-                      if (err)
-                      {
-                          if (feof(f) && err == ERR_MP3_INDATA_UNDERFLOW) break;
-                          if (left > 0) { ptr++; left--; }
-                          continue;
-                      }
-                      MP3FrameInfo info;
-                      MP3GetLastFrameInfo(dec, &info);
-                      if (info.samprate != rate)
-                          rg_audio_set_sample_rate(rate = info.samprate);
-                      int n = info.outputSamps / info.nChans;
-                      for (int i = 0; i < n; i++)
-                      {
-                          out[i].left = pcm[i * info.nChans];
-                          out[i].right = pcm[i * info.nChans + info.nChans - 1];
-                          if (abs(out[i].left) > peak) peak = abs(out[i].left);
-                      }
-                      rg_audio_submit(out, n);
-                      if (++frames % 6 == 0)
-                      {
-                          /* equalizer bars driven by loudness, then the progress bar */
-                          for (int b = 0; b < 12; b++)
-                          {
-                              int h = 2 + (peak * 18 / 32768) * (3 + (b * 5 + frames / 6) % 6) / 8;
-                              int x = 14 + b * (sw - 28) / 12;
-                              rg_gui_draw_rect(x, top + 30, 7, 20 - h, 0, bg, bg);
-                              rg_gui_draw_rect(x, top + 50 - h, 7, h, 0, hi, hi);
-                          }
-                          peak = 0;
-                          int w = size > 0 ? (int)((long long)ftell(f) * (sw - 20) / size) : 0;
-                          rg_gui_draw_rect(10, top + 54, sw - 20, 4, 0, dim, dim);
-                          rg_gui_draw_rect(10, top + 54, w, 4, 0, hi, hi);
-                      }
-                  }
-                  s3_silence();
-                  MP3FreeDecoder(dec);
-                  fclose(f);
-                  song = (song + step + count) % count;
-              }
-              for (int i = 0; i < count; i++) free(list[i]);
-              free(list);
-              rg_input_wait_for_key(RG_KEY_ALL, false, 1000);
-              gui_redraw();
-          }
-          """
-          gui = Path("components/retro-go/rg_gui.h").read_text()
-          disp = Path("components/retro-go/rg_display.h").read_text()
-          aud = Path("components/retro-go/rg_audio.h").read_text()
-          new = "rg_display_get_width" in disp
-          C = C.replace("SCREEN_W", "rg_display_get_width()" if new else "rg_display_get_info()->screen.width")
-          C = C.replace("SCREEN_H", "rg_display_get_height()" if new else "rg_display_get_info()->screen.height")
-          if "rg_gui_get_theme_color" in gui:
-              C = re.sub(r'COLOR\(("\w+"), (\w+)\)', r'rg_gui_get_theme_color("launcher_1", \1, \2)', C)
-          else:
-              C = re.sub(r'COLOR\("\w+", (\w+)\)', r'\1', C)
-          C = C.replace("VOLUME", "if (hit & (RG_KEY_UP | RG_KEY_DOWN)) rg_audio_set_volume(RG_MIN(100, RG_MAX(0, rg_audio_get_volume() + (hit & RG_KEY_UP ? 10 : -10))));" if "rg_audio_set_volume" in aud else "")
-          C = C.replace("FRAME", "rg_audio_frame_t" if "rg_audio_frame_t" in aud else "rg_audio_sample_t")
-          Path("launcher/main/music.inc").write_text(C)
-          app = Path("launcher/main/applications.c")
-          s = app.read_text()
-          Path("/tmp/applications.orig").write_text(s)
-          start = re.search(r"(?m)^static void application_start\(retro_file_t \*(\w+)[^)]*\)\s*\{\n", s)
-          init = re.search(r"(?m)^void applications_init\(void\)\s*\{\n", s)
-          if start and init:
-              f = start[1]
-              hook = f'    if (strlen({f}->name) > 4 && !strcasecmp({f}->name + strlen({f}->name) - 4, ".mp3"))\n    {{\n        s3_player({f}->folder, {f}->name);\n        return;\n    }}\n'
-              tab = '    application("Music Player", "mp3", "mp3", "retro-core", 0);\n'
-              for pos, text in sorted([(start.end(), hook), (init.end(), tab), (start.start(), '#include "music.inc"\n\n')], reverse=True):
-                  s = s[:pos] + text + s[pos:]
-              app.write_text(s)
-              print("Music Player tab added")
-          else:
-              print("::warning::Music Player tab NOT added")
-          MUSIC
-          python3 /tmp/music.py
-          # Faster buttons + momentary power button on GPIO 12
-          cat > /tmp/buttons.py <<'BUTTONS'
-          import re
-          from pathlib import Path
-          f = Path("components/retro-go/rg_input.c")
-          s = f.read_text()
-          Path("/tmp/rg_input.orig").write_text(s)
-          # faster polling and shortest press debounce, where the code has them
-          s, a = re.subn(r"(?m)^(#define\s+\w*DEBOUNCE\w*PRESS\w*\s+)\(?\d+\)?", r"\g<1>1", s)
-          s, b = re.subn(r"rg_task_delay\(10\);", "rg_task_delay(5);", s)
-          print("Button tuning: debounce", a, "polling", b)
-          code = r"""
-          #include <driver/gpio.h>
-          #include <driver/rtc_io.h>
-          #include <esp_sleep.h>
-          #include <freertos/FreeRTOS.h>
-          #include <freertos/task.h>
-
-          #define PWR_PIN GPIO_NUM_12
-          #define LED_PIN GPIO_NUM_2
-
-          static void s3_power_task(void *arg)
-          {
-              // Status LED on
-              gpio_reset_pin(LED_PIN);
-              gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
-              gpio_set_level(LED_PIN, 1);
-
-              // Power button: active-low with internal pull-up
-              gpio_reset_pin(PWR_PIN);
-              gpio_set_direction(PWR_PIN, GPIO_MODE_INPUT);
-              gpio_pullup_en(PWR_PIN);
-              gpio_pulldown_dis(PWR_PIN);
-
-              // Ignore the press that woke the board
-              while (gpio_get_level(PWR_PIN) == 0)
-                  vTaskDelay(pdMS_TO_TICKS(20));
-
-              int held = 0;
-              while (true)
-              {
-                  vTaskDelay(pdMS_TO_TICKS(50));
-                  if (gpio_get_level(PWR_PIN) == 0)
-                  {
-                      if (++held >= 20)          // ~1 second hold → power off
-                      {
-                          gpio_set_level(LED_PIN, 0);
-
-                          // Wait for release so we do not immediately re-wake
-                          while (gpio_get_level(PWR_PIN) == 0)
-                              vTaskDelay(pdMS_TO_TICKS(20));
-                          vTaskDelay(pdMS_TO_TICKS(100));
-
-                          // Deep-sleep setup (RTC domain)
-                          rtc_gpio_init(LED_PIN);
-                          rtc_gpio_set_direction(LED_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
-                          rtc_gpio_set_level(LED_PIN, 0);
-                          rtc_gpio_hold_en(LED_PIN);
-
-                          rtc_gpio_init(PWR_PIN);
-                          rtc_gpio_set_direction(PWR_PIN, RTC_GPIO_MODE_INPUT_ONLY);
-                          rtc_gpio_pullup_en(PWR_PIN);
-                          rtc_gpio_pulldown_dis(PWR_PIN);
-
-                          esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-                          esp_sleep_enable_ext0_wakeup(PWR_PIN, 0);   // wake on LOW
-                          esp_deep_sleep_start();
-                      }
-                  }
-                  else
-                  {
-                      held = 0;
-                  }
-              }
-          }
-
-          """
-          m = re.search(r"(?m)^void rg_input_init\(void\)\s*\{\n", s)
-          if m:
-              start = '    xTaskCreate(s3_power_task, "s3_power", 3072, NULL, 5, NULL);\n'
-              s = s[:m.start()] + code + s[m.start():m.end()] + start + s[m.end():]
-              print("Power button added")
-          else:
-              print("::warning::Power button NOT added")
-          f.write_text(s)
-          BUTTONS
-          python3 /tmp/buttons.py
           python3 - <<'HOOK'
           import re
           from pathlib import Path
@@ -3184,14 +2928,11 @@ jobs:
               rg_gui_alert("Access IP", s3_ip());
           }
 
-          #include "extra.inc"
-
           static bool s3_wifi_menu(void)
           {
               const rg_gui_option_t options[] = {
                   {1, "Wi-Fi connect", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
                   {2, "Access IP", (char *)s3_ip(), RG_DIALOG_FLAG_NORMAL, NULL},
-                  {5, "Play time", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
                   {3, "More...", NULL, RG_DIALOG_FLAG_NORMAL, NULL},
                   RG_DIALOG_END,
               };
@@ -3200,8 +2941,6 @@ jobs:
                   s3_connect();
               else if (sel == 2)
                   rg_gui_alert("Access IP", s3_ip());
-              if (sel == 5)
-                  s3_playtime();
               return sel == 3;
           }
           #define s3_home_menu(...) do { if (s3_wifi_menu()) rg_gui_about_menu(__VA_ARGS__); } while (0)
@@ -3287,25 +3026,10 @@ jobs:
             grep -m12 -A3 -E 'error:|undefined reference|fatal:' /tmp/build.log || tail -n 40 /tmp/build.log
           }
           try_all
-          if [ -z "$BUILT" ] && [ -f /tmp/rg_input.orig ]; then
-            show_errors
-            echo "::warning title=Buttons removed::Retrying without the button changes"
-            cp /tmp/rg_input.orig retro-go/components/retro-go/rg_input.c
-            try_all
-          fi
           if [ -z "$BUILT" ] && [ -f retro-go/launcher/main/panel.inc ]; then
             show_errors
             echo "::warning title=Panel removed::Retrying without the new web panel"
             echo "static void panel_start(void) {}" > retro-go/launcher/main/panel.inc
-            try_all
-          fi
-          if [ -z "$BUILT" ] && [ -f retro-go/launcher/main/extra.inc ]; then
-            show_errors
-            echo "::warning title=Extras removed::Retrying without music and play time"
-            printf "static void s3_playtime(void) {}\n" > retro-go/launcher/main/extra.inc
-            rm -rf retro-go/launcher/main/idf_component.yml
-            cp /tmp/applications.orig retro-go/launcher/main/applications.c
-            cp /tmp/rg_system.orig retro-go/components/retro-go/rg_system.c
             try_all
           fi
 
