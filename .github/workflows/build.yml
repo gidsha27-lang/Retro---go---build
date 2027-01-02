@@ -117,7 +117,7 @@ jobs:
           // Storage (built-in microSD sharing SPI2_HOST with the ST7735 TFT)
           #define RG_STORAGE_ROOT             "/sd"
           #define RG_STORAGE_SDSPI_HOST       SPI2_HOST
-          #define RG_STORAGE_SDSPI_SPEED      10000000   // 10 MHz – reliable on shared SPI
+          #define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
 
           // Audio: MAX98357A I2S amp + 8 ohm 0.5W speaker (VERY fragile — see README)
           // Hardware must limit power: amp on 3V3 only, GAIN pin tied to VIN (3 dB lowest gain).
@@ -2536,91 +2536,25 @@ jobs:
             python3 /tmp/patches/$p.py
           done
 
-          # ----- Button responsiveness + clean power button (GPIO 12) -----
+          # ----- Button responsiveness only (6x6 mm tactiles) -----
           python3 - <<'BUTTONS'
           import re
           from pathlib import Path
           f = Path("components/retro-go/rg_input.c")
           s = f.read_text()
 
-          # 1) Make the input task poll faster (was 10 ms → 4 ms)
-          #    This is the main source of laggy buttons.
+          # Faster input polling (was 10 ms → 4 ms) – biggest lag fix for small buttons
           s, n = re.subn(r"rg_task_delay\(10\);", "rg_task_delay(4);", s)
-          print(f"Input poll delay changed: {n} places")
+          print(f"Input poll delay → 4 ms ({n} places)")
 
-          # 2) Shorten press debounce where the macros exist (safe values)
+          # Lighter press debounce
           s, n = re.subn(r"(?m)^(#define\s+\w*DEBOUNCE\w*PRESS\w*\s+)\(?\d+\)?", r"\g<1>2", s)
           print(f"Debounce macros tuned: {n}")
 
-          # 3) Clean power-button task on GPIO 12 (long-press ≈ 1 s → deep sleep)
-          code = r"""
-          #include <driver/gpio.h>
-          #include <driver/rtc_io.h>
-          #include <esp_sleep.h>
-          #include <freertos/FreeRTOS.h>
-          #include <freertos/task.h>
-
-          #define PWR_PIN GPIO_NUM_12
-          #define LED_PIN GPIO_NUM_2
-
-          static void s3_power_task(void *arg)
-          {
-              gpio_reset_pin(LED_PIN);
-              gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
-              gpio_set_level(LED_PIN, 1);
-
-              gpio_reset_pin(PWR_PIN);
-              gpio_set_direction(PWR_PIN, GPIO_MODE_INPUT);
-              gpio_pullup_en(PWR_PIN);
-              gpio_pulldown_dis(PWR_PIN);
-
-              // Ignore the press that woke the board
-              while (gpio_get_level(PWR_PIN) == 0)
-                  vTaskDelay(pdMS_TO_TICKS(20));
-
-              int held = 0;
-              while (true)
-              {
-                  vTaskDelay(pdMS_TO_TICKS(40));
-                  if (gpio_get_level(PWR_PIN) == 0)
-                  {
-                      if (++held >= 25)          // ~1 second
-                      {
-                          gpio_set_level(LED_PIN, 0);
-                          while (gpio_get_level(PWR_PIN) == 0)
-                              vTaskDelay(pdMS_TO_TICKS(20));
-                          vTaskDelay(pdMS_TO_TICKS(80));
-
-                          rtc_gpio_init(LED_PIN);
-                          rtc_gpio_set_direction(LED_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
-                          rtc_gpio_set_level(LED_PIN, 0);
-                          rtc_gpio_hold_en(LED_PIN);
-
-                          rtc_gpio_init(PWR_PIN);
-                          rtc_gpio_set_direction(PWR_PIN, RTC_GPIO_MODE_INPUT_ONLY);
-                          rtc_gpio_pullup_en(PWR_PIN);
-                          rtc_gpio_pulldown_dis(PWR_PIN);
-
-                          esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-                          esp_sleep_enable_ext0_wakeup(PWR_PIN, 0);
-                          esp_deep_sleep_start();
-                      }
-                  }
-                  else
-                      held = 0;
-              }
-          }
-          """
-          m = re.search(r"(?m)^void rg_input_init\(void\)\s*\{\n", s)
-          if m:
-              start = '    xTaskCreate(s3_power_task, "s3_power", 3072, NULL, 5, NULL);\n'
-              s = s[:m.start()] + code + s[m.start():m.end()] + start + s[m.end():]
-              print("Power button task added")
-          else:
-              print("WARNING: could not find rg_input_init – power button skipped")
-
           f.write_text(s)
+          print("Button responsiveness applied (no power button)")
           BUTTONS
+
           # Launcher Options crash fix attempt
           python3 - <<'MENUFIX'
           import re
