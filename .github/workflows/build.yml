@@ -130,6 +130,7 @@ jobs:
               ILI9341_CMD(0x3A, 0x05);                                       /* 16-bit RGB565 */                          \
               ILI9341_CMD(0xE0, 0x02, 0x1c, 0x07, 0x12, 0x37, 0x32, 0x29, 0x2d, 0x29, 0x25, 0x2B, 0x39, 0x00, 0x01, 0x03, 0x10); \
               ILI9341_CMD(0xE1, 0x03, 0x1d, 0x07, 0x06, 0x2E, 0x2C, 0x29, 0x2D, 0x2E, 0x2E, 0x37, 0x3F, 0x00, 0x00, 0x02, 0x10); \
+              ILI9341_CMD(0x36, 0x60);                                       /* Rotation 3 */                             \
               ILI9341_CMD(0x13);                                             /* Normal display mode on */
 
           // Input: 8 buttons wired to GND (internal pull-ups)
@@ -179,6 +180,41 @@ jobs:
           #define RG_GPIO_SND_I2S_WS          GPIO_NUM_16
           #define RG_GPIO_SND_I2S_DATA        GPIO_NUM_18
           HEADER_EOF
+
+      - name: Speed settings
+        run: |
+          printf '%s\n' '' \
+            CONFIG_COMPILER_OPTIMIZATION_PERF=y \
+            CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y \
+            CONFIG_SPIRAM_MODE_OCT=y \
+            CONFIG_SPIRAM_SPEED_80M=y \
+            CONFIG_ESPTOOLPY_FLASHMODE_QIO=y \
+            CONFIG_ESPTOOLPY_FLASHFREQ_80M=y \
+            CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y \
+            CONFIG_ESP32S3_DATA_CACHE_64KB=y \
+            CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y \
+            >> gba/components/retro-go/targets/esp32-s3-st7735/sdkconfig
+
+      - name: Force screen rotation
+        run: |
+          python3 - <<'PY'
+          import re, glob, sys
+          done = 0
+          files = glob.glob('gba/components/retro-go/drivers/display/*') + glob.glob('gba/components/retro-go/rg_display.c')
+          for f in files:
+              s = open(f).read()
+              s, a = re.subn(r'ILI9341_CMD\(0x36,[^;]*\);', 'ILI9341_CMD(0x36, 0x60);', s)
+              s, b = re.subn(r'(?m)^([ \t]*)RG_SCREEN_INIT\(\);', r'\g<0>\n\1ILI9341_CMD(0x36, 0x60);', s)
+              if a + b:
+                  open(f, 'w').write(s)
+                  print('rotation forced in', f, a, b)
+                  done += 1
+              for line in s.splitlines():
+                  if re.search(r'0x36|RG_SCREEN_INIT|RG_SCREEN_ROTAT', line):
+                      print(f, '|', line.strip())
+          if not done:
+              sys.exit('No place found to set rotation')
+          PY
 
       - name: Build
         run: |
