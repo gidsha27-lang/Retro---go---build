@@ -142,8 +142,8 @@ jobs:
               {RG_KEY_RIGHT,  .num = GPIO_NUM_17, .pullup = 1, .level = 0},\
               {RG_KEY_L,      .num = GPIO_NUM_39, .pullup = 1, .level = 0},\
               {RG_KEY_R,      .num = GPIO_NUM_41, .pullup = 1, .level = 0},\
-              {RG_KEY_A,      .num = GPIO_NUM_8,  .pullup = 1, .level = 0},\
-              {RG_KEY_B,      .num = GPIO_NUM_9,  .pullup = 1, .level = 0},\
+              {RG_KEY_A,      .num = GPIO_NUM_9,  .pullup = 1, .level = 0},\
+              {RG_KEY_B,      .num = GPIO_NUM_8,  .pullup = 1, .level = 0},\
               {RG_KEY_START,  .num = GPIO_NUM_11, .pullup = 1, .level = 0},\
               {RG_KEY_SELECT, .num = GPIO_NUM_13, .pullup = 1, .level = 0},\
           }
