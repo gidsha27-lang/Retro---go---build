@@ -117,7 +117,7 @@ jobs:
           // Storage (built-in microSD sharing SPI2_HOST with the ST7735 TFT)
           #define RG_STORAGE_ROOT             "/sd"
           #define RG_STORAGE_SDSPI_HOST       SPI2_HOST
-          #define RG_STORAGE_SDSPI_SPEED      SDMMC_FREQ_DEFAULT
+          #define RG_STORAGE_SDSPI_SPEED      10000000   // 10 MHz – reliable on shared SPI bus
 
           // Audio: MAX98357A I2S amp + 8 ohm 0.5W speaker (VERY fragile — see README)
           // Hardware must limit power: amp on 3V3 only, GAIN pin tied to VIN (3 dB lowest gain).
@@ -145,8 +145,8 @@ jobs:
           #define RG_SCREEN_OFFSET_X          0
           #define RG_SCREEN_OFFSET_Y          0
           // ST7735 needs ~120 ms after reset and after sleep-out
-          #define RG_SCREEN_RESET_DELAY_MS    120
-          #define RG_SCREEN_SLEEPOUT_DELAY_MS 120
+          #define RG_SCREEN_RESET_DELAY_MS    150
+          #define RG_SCREEN_SLEEPOUT_DELAY_MS 150
           // Small screen: use the smallest GUI font
           #define RG_FONT_DEFAULT             RG_FONT_BASIC_8
 
@@ -3063,36 +3063,57 @@ jobs:
 
           static void s3_power_task(void *arg)
           {
-              rtc_gpio_hold_dis(LED_PIN);
-              rtc_gpio_deinit(LED_PIN);
+              // Status LED on
+              gpio_reset_pin(LED_PIN);
               gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
               gpio_set_level(LED_PIN, 1);
-              rtc_gpio_deinit(PWR_PIN);
+
+              // Power button: active-low with internal pull-up
               gpio_reset_pin(PWR_PIN);
               gpio_set_direction(PWR_PIN, GPIO_MODE_INPUT);
-              gpio_set_pull_mode(PWR_PIN, GPIO_PULLUP_ONLY);
-              /* ignore the press that switched us on */
+              gpio_pullup_en(PWR_PIN);
+              gpio_pulldown_dis(PWR_PIN);
+
+              // Ignore the press that woke the board
               while (gpio_get_level(PWR_PIN) == 0)
-                  vTaskDelay(pdMS_TO_TICKS(50));
+                  vTaskDelay(pdMS_TO_TICKS(20));
+
               int held = 0;
-              while (held < 20)
+              while (true)
               {
                   vTaskDelay(pdMS_TO_TICKS(50));
-                  held = gpio_get_level(PWR_PIN) == 0 ? held + 1 : 0;
+                  if (gpio_get_level(PWR_PIN) == 0)
+                  {
+                      if (++held >= 20)          // ~1 second hold → power off
+                      {
+                          gpio_set_level(LED_PIN, 0);
+
+                          // Wait for release so we do not immediately re-wake
+                          while (gpio_get_level(PWR_PIN) == 0)
+                              vTaskDelay(pdMS_TO_TICKS(20));
+                          vTaskDelay(pdMS_TO_TICKS(100));
+
+                          // Deep-sleep setup (RTC domain)
+                          rtc_gpio_init(LED_PIN);
+                          rtc_gpio_set_direction(LED_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
+                          rtc_gpio_set_level(LED_PIN, 0);
+                          rtc_gpio_hold_en(LED_PIN);
+
+                          rtc_gpio_init(PWR_PIN);
+                          rtc_gpio_set_direction(PWR_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+                          rtc_gpio_pullup_en(PWR_PIN);
+                          rtc_gpio_pulldown_dis(PWR_PIN);
+
+                          esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+                          esp_sleep_enable_ext0_wakeup(PWR_PIN, 0);   // wake on LOW
+                          esp_deep_sleep_start();
+                      }
+                  }
+                  else
+                  {
+                      held = 0;
+                  }
               }
-              gpio_set_level(LED_PIN, 0);
-              while (gpio_get_level(PWR_PIN) == 0)
-                  vTaskDelay(pdMS_TO_TICKS(50));
-              vTaskDelay(pdMS_TO_TICKS(100));
-              rtc_gpio_init(LED_PIN);
-              rtc_gpio_set_direction(LED_PIN, RTC_GPIO_MODE_OUTPUT_ONLY);
-              rtc_gpio_set_level(LED_PIN, 0);
-              rtc_gpio_hold_en(LED_PIN);
-              esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-              rtc_gpio_pullup_en(PWR_PIN);
-              rtc_gpio_pulldown_dis(PWR_PIN);
-              esp_sleep_enable_ext0_wakeup(PWR_PIN, 0);
-              esp_deep_sleep_start();
           }
 
           """
