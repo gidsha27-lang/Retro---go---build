@@ -145,8 +145,8 @@ jobs:
           #define RG_SCREEN_OFFSET_X          0
           #define RG_SCREEN_OFFSET_Y          0
           // ST7735 needs ~120 ms after reset and after sleep-out
-          #define RG_SCREEN_RESET_DELAY_MS    150
-          #define RG_SCREEN_SLEEPOUT_DELAY_MS 150
+          #define RG_SCREEN_RESET_DELAY_MS    120
+          #define RG_SCREEN_SLEEPOUT_DELAY_MS 120
           // Small screen: use the smallest GUI font
           #define RG_FONT_DEFAULT             RG_FONT_BASIC_8
 
@@ -2535,26 +2535,6 @@ jobs:
             echo "== $p"
             python3 /tmp/patches/$p.py
           done
-
-          # ----- Button responsiveness only (6x6 mm tactiles) -----
-          python3 - <<'BUTTONS'
-          import re
-          from pathlib import Path
-          f = Path("components/retro-go/rg_input.c")
-          s = f.read_text()
-
-          # Faster input polling (was 10 ms → 4 ms) – biggest lag fix for small buttons
-          s, n = re.subn(r"rg_task_delay\(10\);", "rg_task_delay(4);", s)
-          print(f"Input poll delay → 4 ms ({n} places)")
-
-          # Lighter press debounce
-          s, n = re.subn(r"(?m)^(#define\s+\w*DEBOUNCE\w*PRESS\w*\s+)\(?\d+\)?", r"\g<1>2", s)
-          print(f"Debounce macros tuned: {n}")
-
-          f.write_text(s)
-          print("Button responsiveness applied (no power button)")
-          BUTTONS
-
           # Launcher Options crash fix attempt
           python3 - <<'MENUFIX'
           import re
@@ -2892,6 +2872,65 @@ jobs:
               f.write_text(m[:end] + code + m[end:])
               print("Wi-Fi home menu added to", f.name)
           HOOK
+          # Faster button polling: 1000 Hz tick, and a delay that can never round down to zero
+          python3 - <<'FAST'
+          from pathlib import Path
+          cfg = Path("components/retro-go/targets/esp32-s3-st7735/sdkconfig")
+          cfg.write_text(cfg.read_text().rstrip("\n") + "\nCONFIG_FREERTOS_HZ=1000\n")
+          f = Path("components/retro-go/rg_input.c")
+          s = f.read_text()
+          n = s.count("rg_task_delay(10);")
+          s = s.replace("rg_task_delay(10);", "rg_task_delay(portTICK_PERIOD_MS > 4 ? portTICK_PERIOD_MS : 4);")
+          f.write_text("#include <freertos/FreeRTOS.h>\n" + s)
+          print("Faster button polling:", n, "places")
+          FAST
+          # GPIO 41 = save and go home, GPIO 39 = quick save (only while a game is running)
+          python3 - <<'HOME'
+          import re
+          from pathlib import Path
+          f = Path("components/retro-go/rg_input.c")
+          s = f.read_text()
+          hdr = Path("components/retro-go/rg_system.h").read_text()
+          s, n = re.subn(r"(?m)^uint32_t rg_input_read_gamepad\(void\)", "static uint32_t s3_read_gamepad(void)", s)
+          assert n == 1, "rg_input_read_gamepad not found"
+          slot = "rg_system_get_app()->saveSlot" if "saveSlot" in hdr else "0"
+          code = """
+          #include <driver/gpio.h>
+
+          uint32_t rg_input_read_gamepad(void)
+          {
+              static bool ready = false, busy = false, was_home = true, was_save = true;
+              if (!ready)
+              {
+                  const int pins[2] = {41, 39};
+                  for (int i = 0; i < 2; i++)
+                  {
+                      gpio_reset_pin(pins[i]);
+                      gpio_set_direction(pins[i], GPIO_MODE_INPUT);
+                      gpio_set_pull_mode(pins[i], GPIO_PULLUP_ONLY);
+                  }
+                  ready = true;
+              }
+              bool home = !gpio_get_level(41), save = !gpio_get_level(39);
+              bool go_home = home && !was_home, do_save = save && !was_save;
+              was_home = home;
+              was_save = save;
+              const rg_app_t *app = rg_system_get_app();
+              if ((go_home || do_save) && !busy && app && !app->isLauncher)
+              {
+                  busy = true;
+                  if (!rg_emu_save_state(SLOT))
+                      rg_gui_alert("Save failed", "Your game is still running");
+                  else if (go_home)
+                      rg_system_exit();
+                  busy = false;
+              }
+              return s3_read_gamepad();
+          }
+          """.replace("SLOT", slot)
+          f.write_text(s + code)
+          print("Save & Home and Quick Save buttons added")
+          HOME
           # skip the slow PSRAM memory test at every boot
           sed -i 's/^CONFIG_SPIRAM_MEMTEST=y/CONFIG_SPIRAM_MEMTEST=n/' components/retro-go/targets/esp32-s3-st7735/sdkconfig
           # Soft-protect 0.5W speaker: default volume 20/100 (user can raise carefully in Options)
