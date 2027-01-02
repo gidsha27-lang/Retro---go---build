@@ -3040,7 +3040,7 @@ jobs:
               print("::warning::Music Player tab NOT added")
           MUSIC
           python3 /tmp/music.py
-          # Faster buttons + momentary power button on GPIO 20
+          # Faster buttons + momentary power button on GPIO 12
           cat > /tmp/buttons.py <<'BUTTONS'
           import re
           from pathlib import Path
@@ -3058,7 +3058,7 @@ jobs:
           #include <freertos/FreeRTOS.h>
           #include <freertos/task.h>
 
-          #define PWR_PIN GPIO_NUM_20
+          #define PWR_PIN GPIO_NUM_12
           #define LED_PIN GPIO_NUM_2
 
           static void s3_power_task(void *arg)
@@ -3068,7 +3068,7 @@ jobs:
               gpio_set_direction(LED_PIN, GPIO_MODE_OUTPUT);
               gpio_set_level(LED_PIN, 1);
               rtc_gpio_deinit(PWR_PIN);
-              gpio_reset_pin(PWR_PIN); /* GPIO 20 is USB D+ by default */
+              gpio_reset_pin(PWR_PIN);
               gpio_set_direction(PWR_PIN, GPIO_MODE_INPUT);
               gpio_set_pull_mode(PWR_PIN, GPIO_PULLUP_ONLY);
               /* ignore the press that switched us on */
