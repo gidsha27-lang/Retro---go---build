@@ -2872,18 +2872,6 @@ jobs:
               f.write_text(m[:end] + code + m[end:])
               print("Wi-Fi home menu added to", f.name)
           HOOK
-          # Faster button polling: 1000 Hz tick, and a delay that can never round down to zero
-          python3 - <<'FAST'
-          from pathlib import Path
-          cfg = Path("components/retro-go/targets/esp32-s3-st7735/sdkconfig")
-          cfg.write_text(cfg.read_text().rstrip("\n") + "\nCONFIG_FREERTOS_HZ=1000\n")
-          f = Path("components/retro-go/rg_input.c")
-          s = f.read_text()
-          n = s.count("rg_task_delay(10);")
-          s = s.replace("rg_task_delay(10);", "rg_task_delay(portTICK_PERIOD_MS > 4 ? portTICK_PERIOD_MS : 4);")
-          f.write_text("#include <freertos/FreeRTOS.h>\n" + s)
-          print("Faster button polling:", n, "places")
-          FAST
           # GPIO 41 = save and go home, GPIO 39 = quick save (only while a game is running)
           python3 - <<'HOME'
           import re
