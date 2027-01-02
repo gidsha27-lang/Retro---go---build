@@ -2462,79 +2462,6 @@ jobs:
           sys.exit(1 if bad else 0)
           EOF_VERIFY
 
-          cat > /tmp/patches/debounce_patch.py <<'EOF_DEBOUNCE'
-          import re
-          from pathlib import Path
-          p = Path("components/retro-go/rg_input.c")
-          s = p.read_text()
-          hdrs = "".join(h.read_text() for h in Path("components/retro-go").glob("*.h"))
-          usleep = "rg_usleep(25)" if "rg_usleep" in hdrs else "esp_rom_delay_us(25)"
-
-          code = r"""#include <driver/gpio.h>
-          #include <esp_rom_sys.h>
-
-          static uint32_t fast_read_6x6(uint32_t stock)
-          {
-              static const struct { int pin; uint32_t key; } pins[10] = {
-                  {4, RG_KEY_UP},     {6, RG_KEY_DOWN},    {15, RG_KEY_LEFT},  {17, RG_KEY_RIGHT},
-                  {8, RG_KEY_A},      {9, RG_KEY_B},       {11, RG_KEY_START}, {13, RG_KEY_SELECT},
-                  {41, RG_KEY_MENU},  {39, RG_KEY_OPTION},
-              };
-              static int64_t last_low[10];
-              static bool ready = false;
-              if (!ready)
-              {
-                  for (int i = 0; i < 10; i++)
-                  {
-                      gpio_set_direction(pins[i].pin, GPIO_MODE_INPUT);
-                      gpio_set_pull_mode(pins[i].pin, GPIO_PULLUP_ONLY);
-                      gpio_pullup_en(pins[i].pin);
-                  }
-                  ready = true;
-              }
-              uint32_t low = 0, mine = 0, state = 0;
-              for (int n = 0; n < 5; n++)
-              {
-                  for (int i = 0; i < 10; i++)
-                      if (gpio_get_level(pins[i].pin) == 0)
-                          low |= 1u << i;
-                  USLEEP;
-              }
-              int64_t now = rg_system_timer();
-              for (int i = 0; i < 10; i++)
-              {
-                  mine |= pins[i].key;
-                  if (low & (1u << i))
-                      last_low[i] = now;
-                  if (last_low[i] && now - last_low[i] < 35000)
-                      state |= pins[i].key;
-              }
-              if ((state & (RG_KEY_SELECT | RG_KEY_START)) == (RG_KEY_SELECT | RG_KEY_START))
-                  state = (state & ~(RG_KEY_SELECT | RG_KEY_START)) | RG_KEY_MENU;
-              if ((state & (RG_KEY_SELECT | RG_KEY_A)) == (RG_KEY_SELECT | RG_KEY_A))
-                  state = (state & ~(RG_KEY_SELECT | RG_KEY_A)) | RG_KEY_OPTION;
-              return (stock & ~mine) | state;
-          }
-
-          """.replace("USLEEP", usleep)
-
-          task = "static void input_task(void *arg)\n{"
-          line = "gamepad_state = apply_remap(local_gamepad_state);"
-          assert s.count(task) == 1, "input_task not found"
-          assert s.count(line) == 1, "remap line not found"
-          s = s.replace(task, code + task, 1)
-          s = s.replace(line, "gamepad_state = apply_remap(fast_read_6x6(local_gamepad_state));", 1)
-
-          # 2 ms sleep that can never round down to zero ticks
-          start = s.index(task)
-          head, body = s[:start], s[start:]
-          body, n = re.subn(r"rg_task_delay\((10|15|20)\);", "rg_task_delay(portTICK_PERIOD_MS > 2 ? portTICK_PERIOD_MS : 2);", body, count=1)
-          p.write_text("#include <freertos/FreeRTOS.h>\n" + head + body)
-          cfg = Path("components/retro-go/targets/esp32-s3-st7735/sdkconfig")
-          cfg.write_text(cfg.read_text().rstrip("\n") + "\nCONFIG_FREERTOS_HZ=1000\n")
-          print("Debounce patch applied, sleep changed in", n, "place")
-          EOF_DEBOUNCE
-
           cat > /tmp/patches/title_scroll_patch.py <<'EOF_TITLE_SCROLL'
           from pathlib import Path
           
@@ -2606,7 +2533,7 @@ jobs:
       - name: 4. Apply the core improvements (plus scrolling game titles)
         run: |
           cd retro-go
-          for p in crop_patch remap_patch debounce_patch features_patch keyboard_patch; do
+          for p in crop_patch remap_patch features_patch keyboard_patch title_scroll_patch; do
             echo "== $p"
             python3 /tmp/patches/$p.py
           done
